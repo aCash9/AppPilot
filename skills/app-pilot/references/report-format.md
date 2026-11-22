@@ -7,7 +7,7 @@ Record the run date/time and timezone, platform/OS, app version/build/revision w
 | Journey or variation | Result | Evidence | Limits |
 | --- | --- | --- | --- |
 
-Use: passed, failed, blocked, or not run. Passed means the stated expectation was actually checked, not merely that no error was noticed. Include test data and starting state needed to interpret the result. Link to local evidence using relative paths in the saved report, with timestamps where helpful.
+Use JSON status values `passed`, `failed`, `blocked`, or `not-run`. Passed means the stated expectation was actually checked, not merely that no error was noticed. Include test data and starting state needed to interpret the result. Link to local evidence using relative paths in the saved report, with timestamps where helpful.
 
 ## Each finding
 
@@ -25,7 +25,7 @@ Summarize tested scope, blockers, untested risks and any test data left behind. 
 
 ## Saved run and generator
 
-Use `reports/app-pilot/<run-id>/steps.json`, `report.md` and `evidence/`. Screenshot files must be visually inspected. Evidence paths in steps JSON are relative to that JSON file and must already exist. The generator refuses report overwrite and missing evidence.
+Use the absolute paths returned by `start-run --app-name NAME` for `steps.json`, `report.md` and `evidence/`. Screenshot files must be visually inspected. Evidence paths in steps JSON are relative to that JSON file and must already exist. The generator refuses report overwrite and missing evidence.
 
 ```json
 {"steps":[{"name":"Create note","expected":"One note appears","actual":"One note with the entered title is visible","status":"passed","evidence":["evidence/created.png"]}]}

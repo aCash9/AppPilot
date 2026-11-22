@@ -54,6 +54,17 @@ def observe(tree, selector):
             'note': 'No data or non-hittable elements cannot alone establish invisibility'}
 
 
+def condition_met(tree, observation, mode):
+    if mode == 'visible':
+        return observation['visible'] is True
+    if mode == 'absent':
+        return observation['absence_confirmed'] is True
+    return (tree.get('scope') == 'viewport' and observation['tree_status'] == 'available'
+            and any(node.get('visible') is not False and
+                    (node.get('in_viewport') is True or node.get('hittable') is True)
+                    for node in observation['matches']))
+
+
 def wait_for(backend, selector, app=None, mode='visible', timeout=30, interval=1):
     for name, value, low, high in [('timeout', timeout, 0.001, 300), ('interval', interval, 0.001, 10)]:
         if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value) or not low <= value <= high:
@@ -65,6 +76,9 @@ def wait_for(backend, selector, app=None, mode='visible', timeout=30, interval=1
     last = {'tree_status': 'unavailable'}
     attempts = 0
     with process_deadline(timeout):
+        native_wait = getattr(type(backend), 'wait_screen', None)
+        if native_wait is not None:
+            return backend.wait_screen(selector, app, mode, timeout, interval)
         while True:
             attempts += 1
             try:
@@ -74,15 +88,14 @@ def wait_for(backend, selector, app=None, mode='visible', timeout=30, interval=1
                 tree = backend.execute('ui.screen', arguments)
                 last = observe(tree, selector)
             except QAError as error:
+                if error.code == 'inspection_timeout' and attempts > 1:
+                    details = dict(error.details or {}, attempts=attempts, condition=mode,
+                                   previous_observation=last)
+                    raise QAError(error.code, 'UI wait ended during a later inspection; earlier attempts did not verify the condition', details) from error
                 if error.code != 'timeout':
                     raise
                 last = {'tree_status': 'unavailable', 'error': error.as_dict()}
-            success = (last.get('visible') is True if mode == 'visible' else
-                       last.get('absence_confirmed') is True if mode == 'absent' else
-                       last.get('tree_status') == 'available' and tree.get('scope') == 'viewport'
-                       and any(node.get('visible') is not False and (node.get('in_viewport') is True or node.get('hittable') is True)
-                               for node in last.get('matches', [])))
-            if success:
+            if last.get('tree_status') == 'available' and condition_met(tree, last, mode):
                 return dict(last, attempts=attempts, condition=mode)
             remaining = deadline - time.monotonic()
             if remaining <= 0:

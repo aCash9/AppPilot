@@ -21,6 +21,7 @@ def generate_report(steps_file, output, feature):
     if not isinstance(steps, list) or len(steps) > 500:
         raise QAError('invalid_report', 'Provide a JSON array of at most 500 observations, or a batch result with steps')
     rows = []
+    screenshots = {}
     statuses = {'passed', 'failed', 'blocked', 'not-run', 'executed'}
     for index, step in enumerate(steps):
         if not isinstance(step, dict):
@@ -43,12 +44,17 @@ def generate_report(steps_file, output, feature):
             target = quote(os.path.relpath(path.resolve(), output.parent.resolve()), safe='/.-_')
             label = _cell(path.name).replace('[', '\\[').replace(']', '\\]')
             links.append('[' + label + '](' + target + ')')
+            if path.suffix.lower() in ('.png', '.jpg', '.jpeg'):
+                screenshots.setdefault(target, label)
         rows.append('| ' + ' | '.join([_cell(step.get('name', step.get('operation', 'Step ' + str(index + 1)))),
                                         status, _cell(step.get('expected', '')), _cell(step.get('actual', '')),
                                         ', '.join(links)]) + ' |')
     text = '# QA report: ' + _cell(feature) + '\n\nGenerated: ' + datetime.now().astimezone().isoformat(timespec='seconds')
     text += '\n\n## Coverage\n\n| Journey / check | Status | Expected | Observed | Evidence |\n| --- | --- | --- | --- | --- |\n'
     text += '\n'.join(rows)
+    if screenshots:
+        text += '\n\n## Screenshots\n\n'
+        text += '\n\n'.join('![' + label + '](' + target + ')' for target, label in screenshots.items())
     metadata = data if isinstance(data, dict) else {}
     cleanup = metadata.get('cleanup_authorized', False)
     if not isinstance(cleanup, bool):

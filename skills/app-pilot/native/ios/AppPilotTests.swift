@@ -67,6 +67,35 @@ final class AppPilotTests: XCTestCase {
         func text(_ key: String, _ fallback: String = "") -> String { if case let .string(value)? = args[key] { return value }; return fallback }
         func number(_ key: String, _ fallback: Double = 0) -> Double { if case let .number(value)? = args[key] { return value }; return fallback }
         func truth(_ key: String) -> Bool { if case let .bool(value)? = args[key] { return value }; return false }
+        if request.op == "ui.wait" {
+            // ui.screen already applies the selector and records source completeness.
+            let probe = Request(op: "ui.screen", args: args, steps: nil, delay_ms: nil)
+            var attempts = 0
+            let deadline = ProcessInfo.processInfo.systemUptime + number("timeout")
+            repeat {
+                var screen = try command(probe)
+                attempts += 1
+                let nodes = screen["elements"] as? [[String: Any]] ?? []
+                let present = nodes.contains { $0["in_viewport"] as? Bool == true }
+                let visible = nodes.contains { $0["hittable"] as? Bool == true }
+                let complete = screen["inspection_complete"] as? Bool == true
+                let met: Bool
+                switch text("mode") {
+                case "present": met = present
+                case "visible": met = visible
+                case "absent": met = complete && nodes.isEmpty
+                default: throw Failure(message: "Invalid wait mode")
+                }
+                print("APP_PILOT_WAIT: attempts=\(attempts) matches=\(nodes.count) complete=\(complete) present=\(present) visible=\(visible)")
+                fflush(stdout)
+                if met {
+                    screen["attempts"] = attempts
+                    return screen
+                }
+                Thread.sleep(forTimeInterval: min(number("interval"), max(0, deadline - ProcessInfo.processInfo.systemUptime)))
+            } while ProcessInfo.processInfo.systemUptime < deadline
+            throw Failure(message: "Wait deadline expired")
+        }
         if request.op == "screen.size" {
             let image = XCUIScreen.main.screenshot().image
             guard let pixels = image.cgImage else { throw Failure(message: "Screen snapshot has no pixel dimensions") }
@@ -275,10 +304,11 @@ final class AppPilotTests: XCTestCase {
             let ref = text(key)
             let identifier = text(key + "_identifier")
             let label = text(key + "_label")
-            var query = app.descendants(matching: .any)
+            let kind = XCUIElement.ElementType(rawValue: UInt(number(key + "_type"))) ?? .any
+            var query = app.descendants(matching: kind)
             if !identifier.isEmpty { query = query.matching(identifier: identifier) }
             else if !label.isEmpty { query = query.matching(NSPredicate(format: "label == %@", label)) }
-            let candidates = identifier.isEmpty && label.isEmpty ? allElements() : query.allElementsBoundByIndex
+            let candidates = kind == .any && identifier.isEmpty && label.isEmpty ? allElements() : query.allElementsBoundByIndex
             let matches = candidates.filter { fingerprint($0.elementType, $0.identifier, $0.label, $0.frame) == ref }
             guard matches.count == 1, matches[0].exists else { throw Failure(message: "Stale or ambiguous ref; take a fresh ui.tree and select a unique ref") }
             return matches[0]
@@ -311,8 +341,6 @@ final class AppPilotTests: XCTestCase {
                 start = try coord(number("x1"), number("y1"))
                 end = try coord(number("x2"), number("y2"))
             } else if request.op == "ui.swipe" {
-                let x = number("x", frame.midX)
-                let y = number("y", frame.midY)
                 let distance = number("distance", min(frame.width, frame.height) * 0.35)
                 var dx = 0.0, dy = 0.0
                 switch text("direction") {
@@ -322,6 +350,11 @@ final class AppPilotTests: XCTestCase {
                 case "right": dx = distance
                 default: throw Failure(message: "direction must be up/down/left/right")
                 }
+                // Keep the existing center start when it fits; center a longer
+                // stroke on its axis when the implicit endpoint would be outside.
+                let centerFits = frame.contains(CGPoint(x: frame.midX + dx, y: frame.midY + dy))
+                let x = number("x", centerFits ? frame.midX : frame.midX - dx / 2)
+                let y = number("y", centerFits ? frame.midY : frame.midY - dy / 2)
                 start = try coord(x, y)
                 end = try coord(x + dx, y + dy)
             } else { throw Failure(message: "Drag requires paired coordinate or ref endpoints") }
@@ -336,6 +369,13 @@ final class AppPilotTests: XCTestCase {
             let element = text("ref").isEmpty ? app : try target()
             element.pinch(withScale: scale, velocity: velocity)
         case "input.fill":
+            var timings: [String: Int] = [:]
+            var phaseStart = ProcessInfo.processInfo.systemUptime
+            func mark(_ name: String) {
+                let now = ProcessInfo.processInfo.systemUptime
+                timings[name] = Int((now - phaseStart) * 1000)
+                phaseStart = now
+            }
             let selected: XCUIElement
             if !text("ref").isEmpty { selected = try target() }
             else {
@@ -357,16 +397,22 @@ final class AppPilotTests: XCTestCase {
             else { matches = query }
             guard matches.count == 1 else { throw Failure(message: "Fill requires a uniquely identifiable editable field") }
             let field = matches.element
+            mark("resolve")
             field.tap()
+            mark("focus")
             let value = field.value as? String ?? ""
             let count = value == field.placeholderValue ? 0 : value.count
             if count > 0 { field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: count)) }
+            mark("clear")
             field.typeText(text("text") + (truth("submit") ? "\n" : ""))
+            mark("type")
             if field.elementType != .secureTextField && !truth("submit") {
                 let actual = field.value as? String ?? ""
                 let expected = text("text")
                 guard actual == expected || (expected.isEmpty && actual == field.placeholderValue) else { throw Failure(message: "Fill did not produce expected field value; inspect field/cursor state before retrying") }
             }
+            mark("verify")
+            return report(["performed": request.op, "timing_ms": timings])
         case "input.text":
             app.typeText(text("text") + (truth("submit") ? "\n" : ""))
         default: throw Failure(message: "Unknown native operation: " + request.op)

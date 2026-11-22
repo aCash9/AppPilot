@@ -15,6 +15,20 @@ class IOSTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.backend = Backend('SIM-ID', Path(self.tmp.name))
 
+    @patch.object(Backend, 'native')
+    def test_ios_wait_dispatches_once_and_checks_returned_evidence(self, native):
+        from app_pilot.observation import wait_for
+        native.return_value = {'scope': 'viewport', 'attempts': 3, 'elements': [
+            {'identifier': 'ready', 'in_viewport': True, 'hittable': True}]}
+        args = {'identifier': 'ready'}
+        observed = wait_for(self.backend, args, app='dev.example', timeout=12, interval=.5)
+        self.assertEqual(observed['attempts'], 3)
+        native.assert_called_once_with('ui.wait', dict(args, app='dev.example', mode='visible', timeout=12, interval=.5))
+        native.return_value = {'scope': 'viewport', 'attempts': 1, 'elements': [],
+                               'inspection_complete': False, 'truncated': True}
+        with self.assertRaises(QAError):
+            wait_for(self.backend, args, app='dev.example', mode='absent')
+
     @patch('app_pilot.ios.run')
     def test_sim_lifecycle_does_not_invoke_shell(self, run):
         run.return_value = 'app: 123'
@@ -76,10 +90,12 @@ class IOSTests(unittest.TestCase):
 
     @patch('app_pilot.ios.run')
     def test_discovery_errors_are_not_successful_empty_inventory(self, run):
-        run.side_effect = QAError('tool_failed', 'denied')
+        run.side_effect = QAError('command_failed', 'xcrun exited unsuccessfully', {'stderr': 'CoreSimulatorService connection refused'})
         with self.assertRaises(QAError) as error:
             discover()
         self.assertEqual(error.exception.code, 'discovery_failed')
+        self.assertIn('host simulator access', error.exception.details['next_step'])
+        self.assertIn('connection refused', error.exception.details['stderr'])
 
 
     @patch('app_pilot.ios.run')
@@ -239,6 +255,30 @@ class IOSTests(unittest.TestCase):
         with patch.dict(os.environ, {'APP_PILOT_XCTESTRUN': str(source)}):
             result = self.backend.native('journey', {'steps': [{'op': 'input.button', 'args': {'button': 'home'}, 'delay_ms': 0}]})
         self.assertEqual(result['completed'], 1)
+
+    @patch('app_pilot.ios.run')
+    def test_action_and_screen_share_one_runner_and_cache_observed_refs(self, run):
+        import base64
+        import plistlib
+        source = Path(self.tmp.name) / 'built.xctestrun'
+        source.write_bytes(plistlib.dumps({'Tests': {'TestBundlePath': '__TESTROOT__/Tests.xctest'}}))
+        self.backend.xctestrun = str(source)
+        def invoke(argv, **kwargs):
+            config = plistlib.loads(Path(argv[argv.index('-xctestrun') + 1]).read_bytes())
+            payload = config['Tests']['EnvironmentVariables']['APP_PILOT_REQUEST']
+            steps = json.loads(base64.b64decode(payload))['steps']
+            self.assertEqual([step['op'] for step in steps], ['ui.tap', 'ui.screen'])
+            self.assertIn('snapshot', kwargs['phase_timeouts'])
+            results = [dict(op='ui.tap', result={'performed': 'ui.tap'}),
+                       dict(op='ui.screen', result={'elements': [{'ref': 'fresh', 'type': 9}]})]
+            return 'APP_PILOT_RESULT:' + base64.b64encode(json.dumps(dict(completed=2, results=results)).encode()).decode()
+        run.side_effect = invoke
+        args = {'app': 'dev.example', 'x': 5, 'y': 10}
+        result = self.backend.native('ui.tap', args, then_screen=True)
+        self.assertEqual(result['screen']['tree_status'], 'available')
+        cache = next((self.backend.state_dir / 'ios-refs').glob('*.json'))
+        self.assertIn('fresh', json.loads(cache.read_text())['refs'])
+        run.assert_called_once()
 
     @patch.object(Backend, 'native')
     @patch('app_pilot.ios.run')

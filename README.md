@@ -57,15 +57,15 @@ python3 skills/app-pilot/scripts/app_pilot.py build-ios-helper
 
 Builds contact no device. Android helper installation is a separate authorized `call helper.install --device ID --args-file helper.json` action with `{"path":"ABSOLUTE_BUILT_APK_PATH"}`. Its package identity is checked before installation. First iOS UI use installs/starts our XCTest runner and requires authorization for helper setup. These helpers are separate from your app. Sources are bundled; no external mobile-control engine is installed.
 
-Builds/state live outside the installed skill: `~/Library/Caches/app-pilot` on macOS or `$XDG_CACHE_HOME/app-pilot` (`~/.cache/app-pilot` by default) on Linux. `APP_PILOT_HOME` overrides that root; `APP_PILOT_STATE_DIR` overrides state only; `APP_PILOT_XCTESTRUN` selects an explicit build of our iOS helper. Rebuild helpers after installing a changed native implementation, including migration from the former mobile-qa name. Old helper/cache data is preserved, not silently removed.
+AppPilot stores runs in `~/Documents/app-pilot/<app-name>/runs/<run-id>/` and shared helper builds and device state in `~/Documents/app-pilot/_runtime/`. Use `start-run --app-name "Spendly"` once per QA run and use the returned absolute paths. Reports and evidence persist until you remove them. Explicit runtime overrides remain available for isolated builds and tests (`APP_PILOT_HOME`, `APP_PILOT_STATE_DIR`, `APP_PILOT_XCTESTRUN`).
 
 ## Tools and evidence
 
 ```sh
-python3 skills/app-pilot/scripts/app_pilot.py ui-screen --device ID --app APP_ID --output reports/run/screen.json
+python3 skills/app-pilot/scripts/app_pilot.py ui-screen --device ID --app APP_ID --output "$RUN"/screen.json
 python3 skills/app-pilot/scripts/app_pilot.py ui-query --device ID --app APP_ID --identifier ELEMENT_ID --timeout 60
-python3 skills/app-pilot/scripts/app_pilot.py screenshot --device ID --path reports/run/evidence/screen.png
-python3 skills/app-pilot/scripts/app_pilot.py report --steps reports/run/steps.json --output reports/run/report.md --feature "Feature name"
+python3 skills/app-pilot/scripts/app_pilot.py screenshot --device ID --path "$RUN"/evidence/screen.png
+python3 skills/app-pilot/scripts/app_pilot.py report --steps "$RUN"/steps.json --output "$RUN"/report.md --feature "Feature name"
 ```
 
 Start with `ui-query` for a known identifier or label, or `ui-screen` to inspect the current viewport. Scroll and inspect again as needed. Use `ui-tree` for hierarchy diagnostics and screenshots for visual checks or gaps in accessibility data. Rebuild the iOS helper to use the new viewport command.
@@ -74,7 +74,7 @@ Waits and assertions forward selectors to viewport inspection too. `wait-for-ele
 
 On iOS, viewport and diagnostic trees use one immutable snapshot. Diagnostic trees retain off-screen nodes but stop at1,000 results; viewport results stop at256. Traversal has a15s local budget and reports truncation. The host watchdog also bounds synchronous XCTest startup (60s), activation/lookup (20s), snapshot acquisition (30s) and traversal (20s), within the180s command maximum and any shorter wait deadline. A stalled Apple API returns `inspection_timeout` with phase diagnostics, never an empty-tree success or automatic action retry. These limits bound the command; they cannot guarantee Apple's snapshot API completes on every app. Rebuild the iOS helper after updating.
 
-Replace IDs/paths with actual values. Progress is stderr and final JSON is stdout. Poll a long-running shell session until completion: initial silence is not an empty tree. Successful query `--output` files and screenshots refuse overwrite. Save evidence outside the installed skill, inspect screenshots and redact private data before sharing. Evidence, logs, UI text and cached refs may contain personal information; the toolkit sends no telemetry and adds no network upload, although tested app actions can contact the app's services.
+Set RUN to the directory returned by start-run. Replace IDs/paths with actual values. Progress is stderr and final JSON is stdout. Poll a long-running shell session until completion: initial silence is not an empty tree. Successful query `--output` files and screenshots refuse overwrite. Save evidence outside the installed skill, inspect screenshots and redact private data before sharing. Evidence, logs, UI text and cached refs may contain personal information; the toolkit sends no telemetry and adds no network upload, although tested app actions can contact the app's services.
 
 [Tool arguments and troubleshooting](skills/app-pilot/references/tools.md) · [Report schema](skills/app-pilot/references/report-format.md) · [Edge cases](skills/app-pilot/references/edge-cases.md)
 
@@ -92,3 +92,11 @@ CI runs these dependency-free checks on macOS/Linux with Python3.9/3.13; its fir
 Before distribution: review the source changes, verify the configured GitHub repository is **private**, commit/push the reviewed files, run hosted CI and test installation from the authenticated Git URL. Prefer a reviewed tag/commit for departmental rollout. Do not upload generated keys, helpers, evidence or caches. Git creation/publication remains an owner action requiring authorization.
 
 Layout: `skills/app-pilot/` is the self-contained installable skill; `scripts/` is its entrypoint, `toolkit/app_pilot/` is the Python package, `native/` contains our helper/fixture sources, and `references/` contains agent guidance. Repository-level `tests/`, `scripts/check_release.py` and `.github/` support maintenance and are not required in installed copies.
+
+On iOS, use `call ui.tap --then-screen` (also drag, swipe, fill or text) when the next decision needs the resulting viewport. Supply the usual device and app arguments. The action and observation share one XCTest launch. Save both with `--output`.
+
+If sandboxed iOS discovery returns a CoreSimulator connection error, request host simulator access for the same read-only discovery command before concluding the simulator is unavailable.
+
+An iOS directional swipe with an implicit origin fits the requested stroke inside the app frame when possible. iOS semantic waits poll selector-scoped viewport observations inside one XCTest launch. Timeout output includes the last available poll summary and phase. Rebuild the iOS helper after updating. Successful iOS fills report milliseconds for field resolution, focus, clearing, typing and verification.
+
+Every QA run delivers a linked `report.md` in its Documents run folder. Captured PNG and JPEG evidence appears inline in the report alongside links to the recorded observations.

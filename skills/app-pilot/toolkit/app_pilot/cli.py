@@ -11,7 +11,7 @@ import time
 import uuid
 import subprocess
 from .core import QAError, FIELDS, validate_request, validate_batch
-from .paths import runtime_root, state_root
+from .paths import runtime_root, state_root, start_run, workspace_root
 
 SKILL = Path(__file__).resolve().parents[2]
 
@@ -47,7 +47,7 @@ def doctor():
     return {'python': sys.version.split()[0], 'android_sdk': str(sdk),
             'tools': {'adb': adb, 'xcrun': shutil.which('xcrun'),
                       'java': shutil.which('java'), 'javac': shutil.which('javac')},
-            'runtime_directory': str(runtime_root()), 'state_directory': str(state_root()),
+            'workspace_directory': str(workspace_root()), 'runtime_directory': str(runtime_root()), 'state_directory': str(state_root()),
             'devices': 'not contacted', 'third_party_python_packages': [],
             'note': 'Tool presence does not verify device access or native helper readiness'}
 
@@ -196,6 +196,8 @@ def parser():
     root.add_argument('--version', action='version', version='app-pilot 0.1.0')
     commands = root.add_subparsers(dest='command', required=True)
     commands.add_parser('doctor', help='Read-only host prerequisites; no device contact')
+    new_run = commands.add_parser('start-run', help='Create the app’s run and evidence directories under Documents/app-pilot')
+    new_run.add_argument('--app-name', required=True)
     devices = commands.add_parser('devices', help='Discover local Android and iOS targets')
     devices.add_argument('--platform', choices=('all', 'android', 'ios'), default='all')
     capabilities = commands.add_parser('capabilities', help='Implemented and pending operation pairs')
@@ -203,6 +205,8 @@ def parser():
     call = commands.add_parser('call', help='Execute one operation and return JSON')
     call.add_argument('operation', choices=sorted(FIELDS))
     call.add_argument('--device')
+    call.add_argument('--then-screen', action='store_true', help='iOS: perform one UI action and inspect the resulting viewport in one XCTest launch')
+    call.add_argument('--output', type=Path)
     arguments = call.add_mutually_exclusive_group()
     arguments.add_argument('--args', help='Operation arguments as a JSON object')
     arguments.add_argument('--args-file', type=Path, help='UTF-8 JSON file; avoids shell quoting errors')
@@ -245,6 +249,9 @@ def parser():
 def main(argv=None):
     try:
         options = parser().parse_args(argv)
+        if options.command == 'start-run':
+            emit({'ok': True, 'result': start_run(options.app_name)})
+            return 0
         if options.command == 'doctor':
             emit({'ok': True, 'result': doctor()})
             return 0
@@ -327,8 +334,15 @@ def main(argv=None):
                 arguments = json.loads(options.args or '{}')
             validate_request(options.operation, arguments)
             backend = get_backend(options.device)
-            value = dispatch(backend, options.device, options.operation, arguments)
-            emit({'ok': True, 'result': value})
+            if options.output and options.output.exists():
+                raise QAError('artifact_exists', 'Choose a new output file before running the action')
+            if options.then_screen:
+                if not options.device.startswith('ios-sim:'):
+                    raise QAError('unsupported', '--then-screen requires an iOS simulator')
+                value = backend.native(options.operation, arguments, then_screen=True)
+            else:
+                value = dispatch(backend, options.device, options.operation, arguments)
+            emit_result(options, {'ok': True, 'result': value})
             return 0
         if options.command == 'batch':
             path = Path(options.file)

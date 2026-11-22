@@ -38,6 +38,15 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(result['attempts'], 2)
         self.assertTrue(result['visible'])
 
+    def test_late_inspection_timeout_keeps_prior_observation(self):
+        backend = Mock()
+        backend.execute.side_effect = [{'elements': []}, QAError('inspection_timeout', 'timeout', {'phase': 'startup'})]
+        with self.assertRaises(QAError) as caught:
+            wait_for(backend, {'text': 'Saved'}, timeout=1, interval=0.001)
+        self.assertEqual(caught.exception.details['attempts'], 2)
+        self.assertEqual(caught.exception.details['phase'], 'startup')
+        self.assertEqual(caught.exception.details['previous_observation']['matches'], [])
+
     def test_setup_error_is_not_retried_or_called_absent(self):
         backend = Mock(); backend.execute.side_effect = QAError('setup_required', 'helper missing')
         with self.assertRaises(QAError) as error:

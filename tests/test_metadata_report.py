@@ -39,6 +39,7 @@ class ReportTests(unittest.TestCase):
             generate_report(steps, output, 'Notes')
             text = output.read_text()
             self.assertIn('executed', text); self.assertIn('passed', text); self.assertIn('[shot.png](shot.png)', text)
+            self.assertIn('![shot.png](shot.png)', text)
             with self.assertRaises(QAError): generate_report(steps, output, 'Notes')
 
     def test_missing_evidence_is_not_linked_as_existing(self):

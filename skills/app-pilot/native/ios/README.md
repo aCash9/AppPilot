@@ -8,7 +8,7 @@ From the repository root:
 python3 skills/app-pilot/scripts/app_pilot.py build-ios-helper
 ```
 
-This generates/builds a new project in the host cache, saves its `.xctestrun` configuration and does not contact a simulator. First UI use installs/starts our QA host and test runner; obtain authorization for that helper setup. It never installs the app under test. `APP_PILOT_XCTESTRUN` can override the saved configuration with a build of this helper. Test products must remain writable and in place.
+This generates/builds a new project under `~/Documents/app-pilot/_runtime/`, saves its `.xctestrun` configuration and does not contact a simulator. First UI use installs/starts our QA host and test runner; obtain authorization for that helper setup. It never installs the app under test. `APP_PILOT_XCTESTRUN` can override the saved configuration with a build of this helper. Test products must remain writable and in place.
 
 Each UI command starts one bounded XCTest session. Startup can take tens of seconds and may change foreground state. App-scoped commands require an explicit bundle ID and an already running app. UI operations activate that running app when necessary and disclose `activated_requested_app`. Foreground checks observe without activating. Coordinates are screen points, not screenshot pixels.
 
@@ -16,6 +16,6 @@ Each UI command starts one bounded XCTest session. Startup can take tens of seco
 
 Screenshots use simctl PNG capture, or the XCTest renderer for JPEG/clip/scale/max_size. Evidence is written exclusively. Crash reports are limited to host diagnostics containing the selected simulator UUID; missing reports are inconclusive. No private Apple APIs or downloaded device engines are used.
 
-For maintainers, `build_fixture.py --output NEW_PATH.app` builds the no-network UIKit fixture without installing it. Install/launch it explicitly with platform tools only on an authorized disposable simulator. Internal native `journey` requests reduce startup overhead for helper regression tests; they are not a public CLI or an authorization bypass. Keep live-device results separate from unit fixtures and compile evidence.
+For maintainers, `build_fixture.py --output NEW_PATH.app` builds the no-network UIKit fixture without installing it. Install/launch it explicitly with platform tools only on an authorized disposable simulator. The CLI uses the internal native `journey` operation for `call --then-screen` so the action and its viewport observation share one launch. A partial result or crash requires inspecting state before resuming. Keep live-device results separate from unit fixtures and compile evidence.
 
 Inspection progress is flushed before activation, scoped lookup, snapshot acquisition and local traversal. The Python host enforces per-phase budgets around synchronous Apple calls; local traversal is iterative and returns truncation after15s or its node limits. A snapshot call that never returns causes a phase-specific inspection_timeout, not a verified empty hierarchy. These watchdogs apply only to read-only inspections; action failures/crashes are never replayed. Rebuild this helper after updating the source.

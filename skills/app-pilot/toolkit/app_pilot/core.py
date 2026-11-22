@@ -124,6 +124,12 @@ def run(argv, timeout=30, binary=False, phase_timeouts=None):
                        if line.startswith(('APP_PILOT_PROGRESS:', 'APP_PILOT_PHASE:'))][-5:]
         details = {'native_progress': markers} if markers else {}
         if phase_timeouts:
+            progress = re.findall(rb'(?m)^APP_PILOT_WAIT: attempts=(\d+) matches=(\d+) complete=(true|false) present=(true|false) visible=(true|false)\r?$', error.stdout or b'')
+            if progress:
+                attempts, matches, complete, present, visible = progress[-1]
+                details['wait_progress'] = dict(attempts=int(attempts), match_count=int(matches),
+                                                inspection_complete=complete == b'true', in_viewport=present == b'true',
+                                                hittable=visible == b'true')
             details.update(phase=phase, phase_elapsed_ms=round((timed_out_at - phase_started) * 1000),
                            budget_seconds=phase_timeouts.get(phase), deadline='overall' if timed_out_at >= overall_deadline else 'phase')
         raise QAError('timeout', Path(argv[0]).name + ' exceeded its execution time limit; inspect target state before retrying', details or None)

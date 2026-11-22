@@ -23,16 +23,20 @@ def discover(include_physical=False):
     if include_physical:
         raise QAError('unsupported', 'Only local iOS simulators are supported')
     found = []
-    failures = []
     try:
         data = json.loads(run(['xcrun', 'simctl', 'list', 'devices', 'available', '--json']))
         for group in data.get('devices', {}).values():
             for item in group:
                 found.append(dict(id='ios-sim:' + item['udid'], platform='ios', name=item['name'], state=item['state'], kind='simulator'))
     except QAError as error:
-        failures.append(str(error))
-    if failures:
-        raise QAError('discovery_failed', 'Apple simulator discovery failed', {'errors': failures})
+        details = {'errors': [str(error)]}
+        stderr = (error.details or {}).get('stderr', '')
+        if stderr:
+            details['stderr'] = stderr[-2000:]
+        if any(term in stderr.lower() for term in ('coresimulator', 'simdiskimaged', 'operation not permitted')):
+            details['next_step'] = ('If sandboxed, request host simulator access and rerun devices --platform ios. '
+                                    'If host discovery also fails, inspect the host CoreSimulator service.')
+        raise QAError('discovery_failed', 'Apple simulator discovery failed', details) from error
     return found
 
 
@@ -44,7 +48,22 @@ class Backend:
     def sim(self, command, *args):
         return run(['xcrun', 'simctl', command, self.device, *map(str, args)])
 
-    def native(self, op, args, _refreshed=False):
+    def wait_screen(self, selector, app, mode, timeout, interval):
+        from .observation import observe, condition_met
+        args = {key: value for key, value in dict(selector, app=app).items() if value is not None}
+        validate_request('ui.screen', args)
+        tree = self.native('ui.wait', dict(args, mode=mode, interval=interval, timeout=timeout))
+        observation = observe(tree, selector)
+        attempts = tree.get('attempts')
+        if type(attempts) is not int or attempts < 1 or not condition_met(tree, observation, mode):
+            raise QAError('driver_error', 'Native wait returned without evidence for the requested condition', observation)
+        return dict(observation, attempts=attempts, condition=mode)
+
+    def native(self, op, args, _refreshed=False, then_screen=False):
+        if then_screen:
+            if op not in ('ui.tap', 'ui.drag', 'ui.swipe', 'input.fill', 'input.text') or not args.get('app'):
+                raise QAError('invalid_argument', '--then-screen requires an explicit app and a tap, drag, swipe, fill or text action')
+            validate_request(op, args)
         source = os.environ.get('APP_PILOT_XCTESTRUN') or getattr(self, 'xctestrun', None)
         if not source:
             raise QAError('setup_required', 'Build native/ios original XCTest helper; set APP_PILOT_XCTESTRUN to the resulting .xctestrun file. See native/ios/README.md.')
@@ -67,6 +86,8 @@ class Backend:
                     node = cached.get('refs', {}).get(args.get(key))
                     if node:
                         request_args[key + '_identifier'] = node.get('identifier', '')
+                        if isinstance(node.get('type'), int):
+                            request_args[key + '_type'] = node['type']
                         request_args[key + '_label'] = node.get('label', '')
         request = {'op': op, 'args': request_args}
         if op == 'journey':
@@ -86,6 +107,9 @@ class Backend:
             if sum(delays) > 60000:
                 raise QAError('invalid_argument', 'Native journey total delay exceeds 60000ms.')
             request = {'op': op, 'args': {}, 'steps': steps}
+        if then_screen:
+            request = {'op': 'journey', 'args': {}, 'steps': [
+                request, {'op': 'ui.screen', 'args': {'app': args['app']}}]}
         payload = base64.b64encode(json.dumps(request, ensure_ascii=False).encode()).decode()
         count = 0
         def patch(node):
@@ -108,11 +132,14 @@ class Backend:
             plistlib.dump(config, handle)
         command_error = None
         started = time.monotonic()
-        inspection = op in ('ui.screen', 'ui.tree')
-        budgets = {'startup': 60, 'runner': 20, 'app_activation': 20, 'lookup': 20, 'snapshot': 30, 'traversal': 20, 'complete': 30} if inspection else None
+        inspection = op in ('ui.screen', 'ui.tree', 'ui.wait')
+        runner_timeout = args['timeout'] if op == 'ui.wait' else 180
+        budgets = {'startup': 60, 'runner': 20, 'app_activation': 20, 'lookup': 20, 'snapshot': 30, 'traversal': 20, 'complete': 30} if inspection or then_screen else None
+        if then_screen:
+            budgets['app_activation'] = 180  # Older helpers keep this phase active during the action.
         try:
-            print('app-pilot: XCTest is running (up to 180s). Wait/poll the host process for final JSON; no immediate stdout is not an empty tree.', file=sys.stderr, flush=True)
-            output = run(['xcodebuild', 'test-without-building', '-xctestrun', str(target), '-destination', 'platform=iOS Simulator,' + 'id=' + self.device, '-destination-timeout', '30', '-only-testing:AppPilotTests/AppPilotTests/testCommand', '-parallel-testing-enabled', 'NO'], timeout=180, **({'phase_timeouts': budgets} if inspection else {}))
+            print('app-pilot: XCTest is running (bounded by the command deadline). Wait/poll the host process for final JSON; no immediate stdout is not an empty tree.', file=sys.stderr, flush=True)
+            output = run(['xcodebuild', 'test-without-building', '-xctestrun', str(target), '-destination', 'platform=iOS Simulator,' + 'id=' + self.device, '-destination-timeout', '30', '-only-testing:AppPilotTests/AppPilotTests/testCommand', '-parallel-testing-enabled', 'NO'], timeout=runner_timeout, **({'phase_timeouts': budgets} if budgets else {}))
         except QAError as error:
             command_error = error
             output = (error.details or {}).get('stdout', '')
@@ -130,6 +157,12 @@ class Backend:
             if inspection and command_error is not None and command_error.code == 'timeout':
                 details.update(phase=(command_error.details or {}).get('phase', 'unknown'),
                                action_outcome='Read-only inspection; app may have been activated; no feature action replayed')
+                if op == 'ui.wait':
+                    progress = (command_error.details or {}).get('wait_progress')
+                    if progress:
+                        details.update(previous_observation=progress, attempts=progress['attempts'], condition=args['mode'])
+                        if (command_error.details or {}).get('deadline') == 'overall':
+                            raise QAError('wait_timeout', 'Wait deadline reached before the condition was verified', details)
                 raise QAError('inspection_timeout', 'XCTest inspection exceeded its phase or overall deadline; no UI condition was verified', details)
             raise QAError('xctest_no_result', 'XCTest exited without a helper result; the action may have run.', details)
         try:
@@ -138,10 +171,12 @@ class Backend:
             raise QAError('driver_error', 'Native helper returned a malformed result.') from error
         if not isinstance(result, dict):
             raise QAError('driver_error', 'Native helper result must be an object.')
+        if op == 'ui.wait' and 'Unknown native operation' in str(result.get('error', '')):
+            raise QAError('setup_required', 'Rebuild the iOS helper for single-runner waits and check APP_PILOT_XCTESTRUN')
         if 'error' in result:
             # The helper rejects stale refs before acting. Recover only exact,
             # unique semantic identity; never replay a crash or a partial journey.
-            if (not _refreshed and 'stale' in str(result['error']).lower()
+            if (not then_screen and not _refreshed and 'stale' in str(result['error']).lower()
                     and op in ('ui.tap', 'ui.double_tap', 'ui.long_press', 'input.fill', 'input.text')
                     and cached.get('app') == args.get('app')):
                 old = cached.get('refs', {}).get(args.get('ref'), {})
@@ -158,7 +193,15 @@ class Backend:
             raise QAError(result.get('code', 'driver_error'), result['error'], details)
         if command_error is not None:
             raise command_error
-        if op in ('ui.tree', 'ui.screen'):
+        if then_screen:
+            steps = result.get('results')
+            if (result.get('completed') != 2 or not isinstance(steps, list) or len(steps) != 2
+                    or any(not isinstance(step, dict) for step in steps)
+                    or [step.get('op') for step in steps] != [op, 'ui.screen']
+                    or any(not isinstance(step.get('result'), dict) for step in steps)):
+                raise QAError('driver_error', 'Incomplete action and screen result; inspect state before resuming')
+            action, result = (step['result'] for step in steps)
+        if then_screen or inspection:
             from .observation import inspection_complete
             if not isinstance(result.get('elements'), list):
                 raise QAError('driver_error', 'Native UI result has no elements array; this is not an empty accessibility tree')
@@ -167,7 +210,7 @@ class Backend:
                                      'runner_elapsed_ms': round((time.monotonic() - started) * 1000),
                                      'next_step': 'Use a bounded wait/retry and inspect a screenshot if no elements are returned'}
             atomic_json(cache_path, {'app': args.get('app'), 'refs': {node['ref']: node for node in result.get('elements', []) if isinstance(node, dict) and 'ref' in node}})
-        return result
+        return {'action': action, 'screen': result} if then_screen else result
 
 
     def scoped_crashes(self):
