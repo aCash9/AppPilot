@@ -48,7 +48,7 @@ Run `batch --device ID --file journey.json`. At most100 steps and bounded delays
 
 ## First-use helper setup
 
-Build with `build-android-helper` or `build-ios-helper` using existing SDK/JDK/Xcode. No packages are downloaded. Android build returns the helper APK path; install it explicitly on the selected emulator when authorized. iOS build saves its XCTest configuration; first UI use runs/installs our test runner on the selected simulator. These helpers are automation infrastructure, distinct from the developer-installed app.
+Build with `build-android-helper` or `build-ios-helper` using existing SDK/JDK/Xcode. No packages are downloaded. Android build returns the helper APK path; install it explicitly on the selected emulator when authorized. iOS build saves its XCTest configuration in the selected state directory. Later commands using that state directory reuse it across shells. For an explicitly selected alternate build, export APP_PILOT_XCTESTRUN once in a persistent shell or supply it with each independent invocation. On iOS, first UI use runs/installs our test runner on the selected simulator. These helpers are automation infrastructure, distinct from the developer-installed app.
 
 Save reports using [report-format.md](report-format.md). No cloud account, live streaming, folding or dedicated WebView DOM tooling is part of this workflow. Embedded web screens can still be exercised through visible UI where the current inspection/input tools support them.
 

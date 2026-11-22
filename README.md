@@ -93,7 +93,7 @@ Before distribution: review the source changes, verify the configured GitHub rep
 
 Layout: `skills/app-pilot/` is the self-contained installable skill; `scripts/` is its entrypoint, `toolkit/app_pilot/` is the Python package, `native/` contains our helper/fixture sources, and `references/` contains agent guidance. Repository-level `tests/`, `scripts/check_release.py` and `.github/` support maintenance and are not required in installed copies.
 
-On iOS, use `call ui.tap --then-screen` (also drag, swipe, fill or text) when the next decision needs the resulting viewport. Supply the usual device and app arguments. The action and observation share one XCTest launch. Save both with `--output`.
+On iOS, use `call ui.tap --then-screen` (also drag, swipe, fill or text) when the next decision needs the resulting viewport. Supply the usual device and app arguments. The saved helper selection persists across shell invocations. The action and observation share one XCTest launch. Save both with `--output`.
 
 If sandboxed iOS discovery returns a CoreSimulator connection error, request host simulator access for the same read-only discovery command before concluding the simulator is unavailable.
 

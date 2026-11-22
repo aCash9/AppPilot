@@ -409,7 +409,7 @@ final class AppPilotTests: XCTestCase {
             if field.elementType != .secureTextField && !truth("submit") {
                 let actual = field.value as? String ?? ""
                 let expected = text("text")
-                guard actual == expected || (expected.isEmpty && actual == field.placeholderValue) else { throw Failure(message: "Fill did not produce expected field value; inspect field/cursor state before retrying") }
+                guard actual == expected || (expected.isEmpty && actual == field.placeholderValue) else { throw Failure(message: "Fill produced an unexpected field value; stop typing, leave the field unsubmitted and inspect its state") }
             }
             mark("verify")
             return report(["performed": request.op, "timing_ms": timings])
