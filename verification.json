@@ -5,7 +5,7 @@
   "distribution": "Private distribution intended; no open-source license selected; configured GitHub visibility not verified",
   "implementation": "Own Python standard-library runtime and Java/Swift helpers; no external device engine",
   "unit_tests": {
-    "passed": 102,
+    "passed": 116,
     "command": "python3 -m unittest discover -s tests -v",
     "host": "macOS, Python3.9.6",
     "scope": "Local-QA runtime plus safety, metadata, reporting, semantic observations and packaging regressions"
@@ -109,5 +109,17 @@
     "origin": "git@github.com:aCash9/AppPilot.git",
     "read_check": "git ls-remote succeeded with no refs",
     "mutation": "Remote was already configured when observed; audit did not create or change it"
+  },
+  "inspection_update": {
+    "date": "2026-11-22",
+    "checks": [
+      "Selector-scoped viewport waits and off-screen presence rejection",
+      "Complete viewport query versus unavailable/empty hierarchy semantics",
+      "Real subprocess phase timeout and outer-deadline enforcement",
+      "Phase-specific iOS timeout parsing without retries",
+      "iOS Simulator helper compiled with iterative immutable-snapshot inspection",
+      "Release package and whitespace checks passed"
+    ],
+    "live_validation": "No Lowe’s app or live simulator journey exercised during this fix; large-app snapshot completion remains environment-dependent"
   }
 }

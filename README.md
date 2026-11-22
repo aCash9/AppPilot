@@ -62,11 +62,17 @@ Builds/state live outside the installed skill: `~/Library/Caches/app-pilot` on m
 ## Tools and evidence
 
 ```sh
-python3 skills/app-pilot/scripts/app_pilot.py ui-tree --device ID --app APP_ID --output reports/run/tree.json
-python3 skills/app-pilot/scripts/app_pilot.py wait-for-element --device ID --app APP_ID --identifier ELEMENT_ID --timeout 60
+python3 skills/app-pilot/scripts/app_pilot.py ui-screen --device ID --app APP_ID --output reports/run/screen.json
+python3 skills/app-pilot/scripts/app_pilot.py ui-query --device ID --app APP_ID --identifier ELEMENT_ID --timeout 60
 python3 skills/app-pilot/scripts/app_pilot.py screenshot --device ID --path reports/run/evidence/screen.png
 python3 skills/app-pilot/scripts/app_pilot.py report --steps reports/run/steps.json --output reports/run/report.md --feature "Feature name"
 ```
+
+Start with `ui-query` for a known identifier or label, or `ui-screen` to inspect the current viewport. Scroll and inspect again as needed. Use `ui-tree` for hierarchy diagnostics and screenshots for visual checks or gaps in accessibility data. Rebuild the iOS helper to use the new viewport command.
+
+Waits and assertions forward selectors to viewport inspection too. `wait-for-element` establishes accessible presence inside the viewport, not unobscured pixel visibility. `assert-not-visible` can confirm only that no matching accessible element was found in a completed viewport inspection with a nonempty source hierarchy; it never proves global app absence. Missing data, truncation and uncertain visibility remain unverified.
+
+On iOS, viewport and diagnostic trees use one immutable snapshot. Diagnostic trees retain off-screen nodes but stop at1,000 results; viewport results stop at256. Traversal has a15s local budget and reports truncation. The host watchdog also bounds synchronous XCTest startup (60s), activation/lookup (20s), snapshot acquisition (30s) and traversal (20s), within the180s command maximum and any shorter wait deadline. A stalled Apple API returns `inspection_timeout` with phase diagnostics, never an empty-tree success or automatic action retry. These limits bound the command; they cannot guarantee Apple's snapshot API completes on every app. Rebuild the iOS helper after updating.
 
 Replace IDs/paths with actual values. Progress is stderr and final JSON is stdout. Poll a long-running shell session until completion: initial silence is not an empty tree. Successful query `--output` files and screenshots refuse overwrite. Save evidence outside the installed skill, inspect screenshots and redact private data before sharing. Evidence, logs, UI text and cached refs may contain personal information; the toolkit sends no telemetry and adds no network upload, although tested app actions can contact the app's services.
 

@@ -9,10 +9,11 @@ from pathlib import Path
 import plistlib
 import re
 import tempfile
+import time
 import sys
 from .core import QAError, run, atomic_json, write_artifact, validate_request, FIELDS
 
-UI_OPS = ('ui.tree', 'ui.tap', 'ui.double_tap', 'ui.long_press', 'ui.drag', 'ui.swipe', 'ui.pinch', 'screen.size', 'input.fill', 'input.text', 'input.button', 'apps.foreground')
+UI_OPS = ('ui.tree', 'ui.screen', 'ui.tap', 'ui.double_tap', 'ui.long_press', 'ui.drag', 'ui.swipe', 'ui.pinch', 'screen.size', 'input.fill', 'input.text', 'input.button', 'apps.foreground')
 COMMON = ('apps.list', 'apps.launch', 'apps.terminate', 'screen.screenshot', 'open_url', 'orientation.get', 'orientation.set', 'location.set', 'location.clear', 'clipboard.get', 'clipboard.set')
 CAPABILITIES_SIM = {op: {'supported': True, 'notes': 'Apple simctl; XCTest build required for UI/orientation/clipboard.set.'} for op in COMMON + UI_OPS + ('logs.get',)}
 CAPABILITIES_SIM.update({op: {'supported': True, 'notes': 'Host diagnostic reports scoped to selected simulator UUID; absence is inconclusive'} for op in ('crashes.list', 'crashes.get')})
@@ -106,9 +107,12 @@ class Backend:
             target = Path(handle.name)
             plistlib.dump(config, handle)
         command_error = None
+        started = time.monotonic()
+        inspection = op in ('ui.screen', 'ui.tree')
+        budgets = {'startup': 60, 'runner': 20, 'app_activation': 20, 'lookup': 20, 'snapshot': 30, 'traversal': 20, 'complete': 30} if inspection else None
         try:
             print('app-pilot: XCTest is running (up to 180s). Wait/poll the host process for final JSON; no immediate stdout is not an empty tree.', file=sys.stderr, flush=True)
-            output = run(['xcodebuild', 'test-without-building', '-xctestrun', str(target), '-destination', 'platform=iOS Simulator,' + 'id=' + self.device, '-destination-timeout', '30', '-only-testing:AppPilotTests/AppPilotTests/testCommand', '-parallel-testing-enabled', 'NO'], timeout=180)
+            output = run(['xcodebuild', 'test-without-building', '-xctestrun', str(target), '-destination', 'platform=iOS Simulator,' + 'id=' + self.device, '-destination-timeout', '30', '-only-testing:AppPilotTests/AppPilotTests/testCommand', '-parallel-testing-enabled', 'NO'], timeout=180, **({'phase_timeouts': budgets} if inspection else {}))
         except QAError as error:
             command_error = error
             output = (error.details or {}).get('stdout', '')
@@ -117,10 +121,16 @@ class Backend:
         matches = re.findall(r'APP_PILOT_RESULT:([A-Za-z0-9+/=]+)', output)
         if not matches:
             details = {'operation': op, 'device': self.device, 'action_outcome': 'unknown; do not replay mutations',
-                       'next_step': 'Inspect runner output and simulator readiness; try a read-only ui.tree before resuming',
+                       'next_step': 'Check the reported phase; use screen.size to isolate runner startup and a screenshot if accessibility is blocked',
+                       'native_progress': ((command_error.details or {}).get('native_progress', []) if command_error else [])
+                       or re.findall(r'APP_PILOT_(?:PROGRESS|PHASE):[^\r\n]+', output)[-5:],
                        'output_tail': output[-4000:]}
             if command_error is not None:
                 details['cause'] = command_error.as_dict()
+            if inspection and command_error is not None and command_error.code == 'timeout':
+                details.update(phase=(command_error.details or {}).get('phase', 'unknown'),
+                               action_outcome='Read-only inspection; app may have been activated; no feature action replayed')
+                raise QAError('inspection_timeout', 'XCTest inspection exceeded its phase or overall deadline; no UI condition was verified', details)
             raise QAError('xctest_no_result', 'XCTest exited without a helper result; the action may have run.', details)
         try:
             result = json.loads(base64.b64decode(matches[-1], validate=True))
@@ -136,7 +146,7 @@ class Backend:
                     and cached.get('app') == args.get('app')):
                 old = cached.get('refs', {}).get(args.get('ref'), {})
                 if old.get('identifier'):
-                    tree = self.native('ui.tree', {'app': args['app']})
+                    tree = self.native('ui.screen', {'app': args['app'], 'identifier': old['identifier']})
                     matches = [node for node in tree['elements'] if node.get('identifier') == old['identifier']
                                and node.get('type') == old.get('type')]
                     if len(matches) == 1:
@@ -148,11 +158,13 @@ class Backend:
             raise QAError(result.get('code', 'driver_error'), result['error'], details)
         if command_error is not None:
             raise command_error
-        if op == 'ui.tree':
+        if op in ('ui.tree', 'ui.screen'):
+            from .observation import inspection_complete
             if not isinstance(result.get('elements'), list):
                 raise QAError('driver_error', 'Native UI result has no elements array; this is not an empty accessibility tree')
-            result['tree_status'] = 'available' if result['elements'] else 'unavailable'
+            result['tree_status'] = 'available' if result['elements'] or inspection_complete(result) else 'unavailable'
             result['diagnostics'] = {'source': 'XCTest', 'app': args.get('app'), 'element_count': len(result['elements']),
+                                     'runner_elapsed_ms': round((time.monotonic() - started) * 1000),
                                      'next_step': 'Use a bounded wait/retry and inspect a screenshot if no elements are returned'}
             atomic_json(cache_path, {'app': args.get('app'), 'refs': {node['ref']: node for node in result.get('elements', []) if isinstance(node, dict) and 'ref' in node}})
         return result

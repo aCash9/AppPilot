@@ -2,6 +2,7 @@
 import XCTest
 import UIKit
 import CryptoKit
+import Darwin
 
 final class AppPilotTests: XCTestCase {
     struct Request: Decodable { let op: String; let args: [String: Value]; let steps: [Request]?; let delay_ms: Int? }
@@ -23,6 +24,7 @@ final class AppPilotTests: XCTestCase {
         do {
             guard let encoded = ProcessInfo.processInfo.environment["APP_PILOT_REQUEST"], let data = Data(base64Encoded: encoded) else { throw Failure(message: "Missing APP_PILOT_REQUEST") }
             let request = try JSONDecoder().decode(Request.self, from: data)
+            phase("runner")
             if request.op == "journey" {
                 guard let steps = request.steps, !steps.isEmpty, steps.count <= 100 else { throw Failure(message: "Journey requires 1..100 steps") }
                 let delays = steps.map { $0.delay_ms ?? 0 }
@@ -42,12 +44,18 @@ final class AppPilotTests: XCTestCase {
                 emit(["results": results, "completed": results.count])
             } else {
                 let result = try command(request)
+                phase("complete")
                 emit(result)
             }
         } catch {
             if !emittedFailure { emit(["error": String(describing: error), "code": "driver_error"]) }
             throw error
         }
+    }
+    private func phase(_ name: String) {
+        print("APP_PILOT_PHASE:" + name)
+        // XCTest stdout is piped. Flush so the host can bound a blocked API call.
+        fflush(stdout)
     }
     private func emit(_ object: [String: Any]) {
         if let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) {
@@ -134,6 +142,7 @@ final class AppPilotTests: XCTestCase {
             return ["pressed": text("button")]
         }
         guard !text("app").isEmpty else { throw Failure(message: "Explicit app bundle ID required for this XCTest operation") }
+        phase("app_activation")
         let app = XCUIApplication(bundleIdentifier: text("app"))
         if request.op == "apps.foreground" { return ["app": text("app"), "foreground": app.state == .runningForeground, "state": app.state.rawValue] }
         if request.op == "apps.terminate" { app.terminate(); return ["terminated": text("app")] }
@@ -147,14 +156,113 @@ final class AppPilotTests: XCTestCase {
             result["app"] = text("app")
             return result
         }
+        func fingerprint(_ type: XCUIElement.ElementType, _ identifier: String, _ label: String, _ frame: CGRect) -> String {
+            let value = "\(type.rawValue)|\(identifier)|\(label)|\(frame)"
+            return "qa:" + SHA256.hash(data: Data(value.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        }
+        if request.op == "ui.screen" || request.op == "ui.tree" {
+            let started = ProcessInfo.processInfo.systemUptime
+            let full = request.op == "ui.tree"
+            let wanted = full ? "" : text("identifier")
+            let search = full ? "" : text("text")
+            let wantedRef = full ? "" : text("ref")
+            let scrollTypes: Set<XCUIElement.ElementType> = [.scrollView, .table, .collectionView, .webView]
+            let containerTypes: Set<XCUIElement.ElementType> = [.application, .window, .other, .group]
+            func matchesText(_ label: String, _ value: String) -> Bool {
+                search.isEmpty || [label, value].contains { truth("exact") ? $0 == search : $0.contains(search) }
+            }
+            func node(_ attrs: any XCUIElementAttributes, rect: CGRect, outputRect: CGRect, inViewport: Bool) -> [String: Any] {
+                let values = [outputRect.minX, outputRect.minY, outputRect.width, outputRect.height]
+                let bounds: Any = values.allSatisfy { $0.isFinite }
+                    ? ["x": outputRect.minX, "y": outputRect.minY, "width": outputRect.width, "height": outputRect.height] as Any : NSNull()
+                return ["ref": fingerprint(attrs.elementType, attrs.identifier, attrs.label, rect),
+                        "type": attrs.elementType.rawValue, "identifier": attrs.identifier, "label": attrs.label,
+                        "value": String(describing: attrs.value ?? ""), "enabled": attrs.isEnabled,
+                        "scrollable": scrollTypes.contains(attrs.elementType), "rect": bounds, "in_viewport": inViewport]
+            }
+            func inspection(_ nodes: [[String: Any]], truncated: Bool, complete: Bool, inspected: Int, source: String) -> [String: Any] {
+                report(["scope": full ? "hierarchy" : "viewport", "elements": nodes, "truncated": truncated,
+                        "inspection_complete": complete && !truncated && inspected > 0, "inspected_count": inspected, "units": "points", "visibility_source": source,
+                        "collection_ms": Int((ProcessInfo.processInfo.systemUptime - started) * 1000)])
+            }
+            if !wanted.isEmpty {
+                phase("lookup")
+                let matches = app.descendants(matching: .any).matching(identifier: wanted)
+                let candidate = matches.firstMatch
+                if matches.count == 1 && candidate.isHittable {
+                    let snapshot = try candidate.snapshot()
+                    let rect = snapshot.frame
+                    let clipped = rect.intersection(app.frame)
+                    if !rect.isEmpty && !rect.isInfinite && !clipped.isEmpty
+                        && matchesText(snapshot.label, String(describing: snapshot.value ?? "")) {
+                        var item = node(snapshot, rect: rect, outputRect: clipped, inViewport: true)
+                        if wantedRef.isEmpty || item["ref"] as? String == wantedRef {
+                            item["hittable"] = true
+                            return inspection([item], truncated: false, complete: true, inspected: 1, source: "XCTest hit testing; unique identifier")
+                        }
+                    }
+                }
+            }
+            phase("snapshot")
+            // One immutable snapshot, never a live property/hit-test query per node.
+            // This synchronous Apple API is bounded by the host's phase watchdog.
+            let snapshot = try app.snapshot()
+            phase("traversal")
+            let traversalStarted = ProcessInfo.processInfo.systemUptime
+            var nodes: [[String: Any]] = []
+            var visited = 0
+            var truncated = false
+            // Iterative DFS avoids a stack overflow on deeply nested app layouts.
+            var pending: [(element: any XCUIElementSnapshot, clip: CGRect)] = snapshot.children.reversed().map { ($0, snapshot.frame) }
+            while !pending.isEmpty {
+                if visited >= (full ? 20000 : 5000) || nodes.count >= (full ? 1000 : 256)
+                    || ProcessInfo.processInfo.systemUptime - traversalStarted >= 15 {
+                    truncated = true
+                    break
+                }
+                let (element, clip) = pending.removeLast()
+                visited += 1
+                let type = element.elementType
+                let rect = element.frame
+                let intersection = rect.intersection(clip)
+                let hasBounds = !rect.isEmpty && !rect.isInfinite
+                let inViewport = hasBounds && !intersection.isEmpty
+                let clipsChildren = hasBounds && (scrollTypes.contains(type) || type == .window)
+                if !full && clipsChildren && intersection.isEmpty { continue }
+                if full || (inViewport && (wanted.isEmpty || element.identifier == wanted)
+                    && (scrollTypes.contains(type) || !containerTypes.contains(type) || !element.label.isEmpty || !element.identifier.isEmpty)
+                    && matchesText(element.label, String(describing: element.value ?? ""))) {
+                    var item = node(element, rect: rect, outputRect: full ? rect : intersection, inViewport: inViewport)
+                    if !inViewport { item["visible"] = false }
+                    if wantedRef.isEmpty || item["ref"] as? String == wantedRef { nodes.append(item) }
+                }
+                for child in element.children.reversed() {
+                    pending.append((child, clipsChildren ? intersection : clip))
+                }
+            }
+            if !full && (!search.isEmpty || !wanted.isEmpty || !wantedRef.isEmpty), nodes.count == 1, !truncated {
+                let item = nodes[0]
+                let identifier = item["identifier"] as? String ?? ""
+                let label = item["label"] as? String ?? ""
+                if !identifier.isEmpty || !label.isEmpty {
+                    phase("lookup")
+                    let predicate = identifier.isEmpty ? NSPredicate(format: "label == %@", label)
+                        : NSPredicate(format: "identifier == %@", identifier)
+                    let matches = app.descendants(matching: .any).matching(predicate)
+                    let candidate = matches.firstMatch
+                    if matches.count == 1 && candidate.isHittable
+                        && fingerprint(candidate.elementType, candidate.identifier, candidate.label, candidate.frame) == item["ref"] as? String {
+                        nodes[0]["hittable"] = true
+                    }
+                }
+            }
+            return inspection(nodes, truncated: truncated, complete: visited > 0, inspected: visited,
+                              source: "XCTest snapshot frames clipped to viewport; occlusion unknown, off-screen nodes retained only in hierarchy mode")
+        }
         let frame = app.frame
         func coord(_ x: Double, _ y: Double) throws -> XCUICoordinate {
             guard x.isFinite && y.isFinite && frame.contains(CGPoint(x: x, y: y)) else { throw Failure(message: "Coordinate outside application frame") }
             return app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0)).withOffset(CGVector(dx: x - frame.minX, dy: y - frame.minY))
-        }
-        func fingerprint(_ type: XCUIElement.ElementType, _ identifier: String, _ label: String, _ frame: CGRect) -> String {
-            let value = "\(type.rawValue)|\(identifier)|\(label)|\(frame)"
-            return "qa:" + SHA256.hash(data: Data(value.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
         }
         var cachedElements: [XCUIElement]?
         func allElements() -> [XCUIElement] {
@@ -176,19 +284,6 @@ final class AppPilotTests: XCTestCase {
             return matches[0]
         }
         switch request.op {
-        case "ui.tree":
-            let elements = allElements()
-            let nodes: [[String: Any]] = elements.prefix(1000).map { e in
-                let type = e.elementType
-                let identifier = e.identifier
-                let label = e.label
-                let value = String(describing: e.value ?? "")
-                let rect = e.frame
-                let enabled = e.isEnabled
-                let hittable = e.isHittable
-                return ["ref": fingerprint(type, identifier, label, rect), "type": type.rawValue, "identifier": identifier, "label": label, "value": value, "enabled": enabled, "hittable": hittable, "rect": ["x": rect.minX, "y": rect.minY, "width": rect.width, "height": rect.height]]
-            }
-            return report(["elements": nodes, "truncated": elements.count > 1000, "units": "points"])
         case "ui.tap", "ui.double_tap", "ui.long_press":
             let duration = min(10, max(0.05, number("duration_ms", 1000) / 1000))
             if !text("ref").isEmpty {

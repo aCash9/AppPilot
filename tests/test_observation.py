@@ -22,6 +22,10 @@ class ObservationTests(unittest.TestCase):
         for tree in ({'elements': []}, {'elements': [{'label': 'Other'}], 'truncated': True}):
             self.assertFalse(observe(tree, {'text': 'Missing'})['absence_confirmed'])
 
+    def test_viewport_miss_cannot_prove_absence(self):
+        tree = {'scope': 'viewport', 'elements': [{'label': 'Visible control'}]}
+        self.assertFalse(observe(tree, {'text': 'Offscreen row'})['absence_confirmed'])
+
     def test_non_hittable_does_not_mean_invisible(self):
         result = observe({'elements': [{'label': 'Notes', 'hittable': False}]}, {'text': 'Notes'})
         self.assertIsNone(result['visible'])
@@ -47,3 +51,37 @@ class ObservationTests(unittest.TestCase):
             wait_for(backend, {'text': 'Notes'}, timeout=0.02, interval=0.005)
         self.assertEqual(error.exception.code, 'wait_timeout')
         self.assertEqual(error.exception.details['last_observation']['tree_status'], 'unavailable')
+
+    def test_wait_forwards_selectors_to_viewport_inspection(self):
+        backend = Mock()
+        backend.execute.return_value = {'scope':'viewport', 'elements':[{'identifier':'qa.save', 'hittable':True}]}
+        backend.execute.return_value['elements'][0]['label']='Save'
+        wait_for(backend, {'identifier':'qa.save','text':'Save','exact':True}, app='org.qa', timeout=1)
+        backend.execute.assert_called_once_with('ui.screen', {'identifier':'qa.save','text':'Save','exact':True,'app':'org.qa'})
+
+    def test_presence_wait_rejects_offscreen_match(self):
+        backend=Mock()
+        backend.execute.return_value={'scope':'viewport','elements':[{'identifier':'qa.row','in_viewport':False,'visible':False}]}
+        with self.assertRaises(QAError):
+            wait_for(backend, {'identifier':'qa.row'}, mode='present', timeout=0.005, interval=0.001)
+
+    def test_complete_viewport_query_can_verify_scoped_nonvisibility(self):
+        result=observe({'scope':'viewport','inspection_complete':True,'inspected_count':3,'elements':[]}, {'text':'Saved'})
+        self.assertTrue(result['absence_confirmed'])
+        self.assertEqual(result['absence_scope'],'viewport accessibility')
+        for tree in ({'scope':'viewport','elements':[]},
+                     {'scope':'viewport','inspection_complete':True,'inspected_count':0,'elements':[]},
+                     {'scope':'viewport','inspection_complete':True,'truncated':True,'elements':[]}):
+            self.assertFalse(observe(tree, {'text':'Saved'})['absence_confirmed'])
+
+    def test_unknown_visibility_never_passes_negative_wait(self):
+        backend=Mock(); backend.execute.return_value={'scope':'viewport','inspection_complete':True,
+            'elements':[{'label':'Saved','in_viewport':True,'hittable':False}]}
+        with self.assertRaises(QAError):
+            wait_for(backend, {'text':'Saved'}, mode='absent', timeout=0.005, interval=0.001)
+
+    def test_presence_wait_accepts_only_in_viewport_geometry(self):
+        backend=Mock(); backend.execute.return_value={'scope':'viewport','elements':[{'identifier':'qa.title','in_viewport':True}]}
+        result=wait_for(backend,{'identifier':'qa.title'},mode='present',timeout=1)
+        self.assertEqual(result['condition'],'present')
+        self.assertIsNone(result['visible'])

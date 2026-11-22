@@ -58,5 +58,35 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 'unknown_operation')
 
 
+class InspectionPhaseTests(unittest.TestCase):
+    def test_stuck_snapshot_is_killed_before_global_timeout(self):
+        import time
+        code = 'import time;print("APP_PILOT_PHASE:snapshot",flush=True);time.sleep(10)'
+        started=time.monotonic()
+        with self.assertRaises(QAError) as failure:
+            run([sys.executable,'-c',code],timeout=5,phase_timeouts={'startup':2,'snapshot':0.1})
+        self.assertEqual(failure.exception.code,'timeout')
+        self.assertEqual(failure.exception.details['phase'],'snapshot')
+        self.assertLess(time.monotonic()-started,2)
+
+    def test_phase_changes_do_not_discard_final_output(self):
+        code='import time;print("APP_PILOT_PHASE:snapshot",flush=True);time.sleep(.05);print("APP_PILOT_PHASE:traversal",flush=True);time.sleep(.05);print("done",flush=True)'
+        output=run([sys.executable,'-c',code],timeout=3,phase_timeouts={'startup':2,'snapshot':1,'traversal':1})
+        self.assertTrue(output.endswith('done\n'))
+
+    def test_outer_observation_deadline_caps_phase_watchdog(self):
+        from app_pilot.core import process_deadline
+        import time
+        started=time.monotonic()
+        with process_deadline(.1), self.assertRaises(QAError):
+            run([sys.executable,'-c','import time;time.sleep(10)'],timeout=5,phase_timeouts={'startup':3})
+        self.assertLess(time.monotonic()-started,1)
+
+    def test_partial_progress_line_does_not_hide_snapshot_phase(self):
+        code='import sys,time;sys.stdout.write("APP_PILOT_PHASE:snap");sys.stdout.flush();time.sleep(.15);print("shot",flush=True);time.sleep(10)'
+        with self.assertRaises(QAError) as failure:
+            run([sys.executable,'-c',code],timeout=2,phase_timeouts={'startup':.6,'snapshot':.1})
+        self.assertEqual(failure.exception.details['phase'],'snapshot')
+
 if __name__ == '__main__':
     unittest.main()

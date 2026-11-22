@@ -66,6 +66,34 @@ class Backend:
             elements.append(attrs)
         return dict(snapshot=identity, elements=elements, xml=xml)
 
+    def _screen(self, args):
+        from .observation import matches_selector
+
+        tree = self._tree()
+        elements = []
+        keys = ('ref', 'text', 'resource-id', 'content-desc', 'class', 'bounds', 'focusable',
+                'visible', 'enabled', 'clickable', 'scrollable', 'checked', 'selected')
+        for node in tree['elements']:
+            if args.get('app') and node.get('package') != args['app']:
+                continue
+            if not matches_selector(node, args):
+                continue
+            if node.get('visible') is False:
+                continue
+            bounds = re.fullmatch(r'\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]', node.get('bounds', ''))
+            if not bounds:
+                continue
+            x1, y1, x2, y2 = map(int, bounds.groups())
+            if x2 <= x1 or y2 <= y1:
+                continue
+            if not any(node.get(key) for key in ('text', 'resource-id', 'content-desc')) and not any(
+                node.get(key) == 'true' for key in ('clickable', 'scrollable', 'focusable')
+            ):
+                continue
+            elements.append(dict({key: node[key] for key in keys if key in node}, in_viewport=True))
+        return {'scope': 'viewport', 'snapshot': tree['snapshot'], 'elements': elements[:256],
+                'truncated': len(elements) > 256, 'inspected_count': len(tree['elements']), 'inspection_complete': bool(tree['elements']) and len(elements) <= 256, 'units': 'pixels'}
+
     def _point(self, args):
         if 'ref' in args:
             tree = self._tree()
@@ -110,6 +138,8 @@ class Backend:
             if not match:
                 raise QAError('unsupported', 'OS input-method dump has no recognized visibility field')
             return {'visible': match.group(1) == 'true'}
+        if operation == 'ui.screen':
+            return self._screen(args)
         if operation == 'ui.tree':
             return self._tree()
         if operation in ('ui.tap', 'ui.double_tap', 'ui.long_press'):

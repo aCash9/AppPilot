@@ -4,25 +4,34 @@ import time
 from .core import QAError, process_deadline
 
 
+def matches_selector(node, selector):
+    identifier = node.get('identifier', node.get('resource-id', ''))
+    if selector.get('identifier') and identifier != selector['identifier']:
+        return False
+    if selector.get('ref') and node.get('ref') != selector['ref']:
+        return False
+    wanted = selector.get('text')
+    if not wanted:
+        return True
+    texts = [str(node[key]) for key in ('text', 'label', 'name', 'value', 'content-desc')
+             if node.get(key) is not None]
+    return any(value == wanted if selector.get('exact') else wanted in value for value in texts)
+
+
+def inspection_complete(tree):
+    """A completed zero-match query needs evidence of a nonempty source hierarchy."""
+    count = tree.get('inspected_count', 0) if isinstance(tree, dict) else 0
+    return (isinstance(count, int) and not isinstance(count, bool) and count > 0
+            and tree.get('inspection_complete') is True and not tree.get('truncated', False))
+
+
 def observe(tree, selector):
     if not any(selector.get(key) for key in ('text', 'identifier', 'ref')):
         raise QAError('invalid_argument', 'Provide --text, --identifier or --ref; screen names are not guessed')
     nodes = tree.get('elements') if isinstance(tree, dict) else None
-    available = isinstance(nodes, list) and bool(nodes) and tree.get('tree_status') != 'unavailable'
-    matches = []
-    for node in nodes or []:
-        if not isinstance(node, dict):
-            continue
-        identifier = node.get('identifier', node.get('resource-id', ''))
-        texts = [str(node[key]) if node.get(key) is not None else '' for key in ('text', 'label', 'name', 'value', 'content-desc')]
-        wanted = selector.get('text')
-        if wanted and not any((value == wanted if selector.get('exact') else wanted in value) for value in texts):
-            continue
-        if selector.get('identifier') and identifier != selector['identifier']:
-            continue
-        if selector.get('ref') and node.get('ref') != selector['ref']:
-            continue
-        matches.append(node)
+    complete = inspection_complete(tree)
+    available = isinstance(nodes, list) and (bool(nodes) or complete) and tree.get('tree_status') != 'unavailable'
+    matches = [node for node in nodes or [] if isinstance(node, dict) and matches_selector(node, selector)]
     visibility = []
     for node in matches:
         explicit = node.get('visible', node.get('visible-to-user', node.get('displayed')))
@@ -36,10 +45,11 @@ def observe(tree, selector):
             # A label may be visible without being tappable, or occluded.
             visibility.append(None)
     visible = True if True in visibility else (False if visibility and all(v is False for v in visibility) else None)
-    absence = available and not tree.get('truncated', False) and (not matches or visible is False)
+    viewport = isinstance(tree, dict) and tree.get('scope') == 'viewport'
+    absence = available and not tree.get('truncated', False) and (complete if viewport else True) and (not matches or visible is False)
     return {'tree_status': 'available' if available else 'unavailable',
             'matches': matches[:20], 'match_count': len(matches), 'visible': visible,
-            'absence_confirmed': absence, 'truncated': bool(tree.get('truncated', False)) if isinstance(tree, dict) else False,
+            'absence_confirmed': absence, 'absence_scope': 'viewport accessibility' if viewport else 'accessibility hierarchy', 'truncated': bool(tree.get('truncated', False)) if isinstance(tree, dict) else False,
             'diagnostics': tree.get('diagnostics', {}) if isinstance(tree, dict) else {},
             'note': 'No data or non-hittable elements cannot alone establish invisibility'}
 
@@ -58,7 +68,10 @@ def wait_for(backend, selector, app=None, mode='visible', timeout=30, interval=1
         while True:
             attempts += 1
             try:
-                tree = backend.execute('ui.tree', {'app': app} if app else {})
+                arguments = {key: value for key, value in selector.items() if value is not None}
+                if app:
+                    arguments['app'] = app
+                tree = backend.execute('ui.screen', arguments)
                 last = observe(tree, selector)
             except QAError as error:
                 if error.code != 'timeout':
@@ -66,7 +79,9 @@ def wait_for(backend, selector, app=None, mode='visible', timeout=30, interval=1
                 last = {'tree_status': 'unavailable', 'error': error.as_dict()}
             success = (last.get('visible') is True if mode == 'visible' else
                        last.get('absence_confirmed') is True if mode == 'absent' else
-                       last.get('tree_status') == 'available' and last.get('match_count', 0) > 0)
+                       last.get('tree_status') == 'available' and tree.get('scope') == 'viewport'
+                       and any(node.get('visible') is not False and (node.get('in_viewport') is True or node.get('hittable') is True)
+                               for node in last.get('matches', [])))
             if success:
                 return dict(last, attempts=attempts, condition=mode)
             remaining = deadline - time.monotonic()

@@ -14,6 +14,22 @@ class AndroidTests(unittest.TestCase):
         self.backend = Backend('android:serial', Path(self.tmp.name))
 
     @patch('app_pilot.android.run')
+    def test_screen_hides_clipped_nodes_and_refreshes_after_scroll(self, run):
+        run.return_value = ('<hierarchy><node bounds="[0,0][200,200]">'
+                            '<node text="Go" bounds="[10,20][110,60]" clickable="true" />'
+                            '<node text="Next" bounds="[10,200][110,200]" />'
+                            '</node></hierarchy>')
+        screen = self.backend.execute('ui.screen', {})
+        self.assertEqual([node['text'] for node in screen['elements']], ['Go'])
+        self.assertNotIn('xml', screen)
+        self.backend.execute('ui.tap', {'ref': screen['elements'][0]['ref']})
+        self.assertEqual(run.call_args.args[0][-1], 'input tap 60 40')
+        self.backend.execute('ui.swipe', {'x1': 100, 'y1': 175, 'x2': 100, 'y2': 50})
+        run.return_value = run.return_value.replace('[10,200][110,200]', '[10,120][110,160]')
+        screen = self.backend.execute('ui.screen', {})
+        self.assertEqual([node['text'] for node in screen['elements']], ['Go', 'Next'])
+
+    @patch('app_pilot.android.run')
     def test_discovery_preserves_unauthorized(self, run):
         run.return_value = 'List of devices attached\none device product:a model:Pixel_7 device:a\ntwo unauthorized\n'
         devices = Backend.discover()

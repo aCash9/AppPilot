@@ -10,6 +10,15 @@ from app_pilot.core import QAError
 
 
 class CLITests(unittest.TestCase):
+    def test_ui_query_sends_identifier_to_screen_backend(self):
+        backend = unittest.mock.Mock()
+        backend.execute.return_value = {'elements': [{'identifier': 'qa.tap', 'hittable': True}]}
+        with patch('app_pilot.cli.get_backend', return_value=backend), patch('app_pilot.cli.emit'):
+            status = main(['ui-query', '--device', 'ios-sim:fixture', '--app', 'org.qa.fixture',
+                           '--identifier', 'qa.tap'])
+        self.assertEqual(status, 0)
+        backend.execute.assert_called_once_with('ui.screen', {'app': 'org.qa.fixture', 'identifier': 'qa.tap'})
+
     def test_device_is_required_before_backend_creation(self):
         with patch('app_pilot.cli.get_backend') as backend, patch('sys.stdout'):
             self.assertEqual(main(['call', 'apps.list']), 2)

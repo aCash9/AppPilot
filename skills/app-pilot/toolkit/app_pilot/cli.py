@@ -152,10 +152,11 @@ def dispatch(backend, device, operation, args):
             raise QAError('invalid_argument', 'filters must be text or an array of expressions')
         args['filters'] = filters + ['process=' + app]
     result = backend.execute(operation, args)
-    if operation == 'ui.tree':
+    if operation in ('ui.tree', 'ui.screen'):
+        from .observation import inspection_complete
         if not isinstance(result, dict) or not isinstance(result.get('elements'), list):
             raise QAError('driver_error', 'UI helper returned no elements array; this is not evidence of an empty tree')
-        result.setdefault('tree_status', 'available' if result['elements'] else 'unavailable')
+        result.setdefault('tree_status', 'available' if result['elements'] or inspection_complete(result) else 'unavailable')
         result.setdefault('diagnostics', {'app': args.get('app'), 'element_count': len(result['elements']),
                                         'next_step': 'Inspect a screenshot and use a bounded wait/retry if no usable elements exist'})
     return result
@@ -210,10 +211,10 @@ def parser():
     app.add_argument('--app', required=True)
     info = commands.add_parser('app-info', help='Read installed version/build and available installation metadata')
     info.add_argument('--device', required=True); info.add_argument('--app', required=True)
-    for name in ('ui-tree', 'screenshot', 'tap', 'type-text'):
+    for name in ('ui-screen', 'ui-tree', 'screenshot', 'tap', 'type-text'):
         command = commands.add_parser(name, help='Convenience command; iOS coordinates are screen points, Android coordinates are pixels')
         command.add_argument('--device', required=True); command.add_argument('--app')
-        if name == 'ui-tree': command.add_argument('--output', type=Path, help='Save the complete final JSON result to a new file')
+        if name in ('ui-screen', 'ui-tree'): command.add_argument('--output', type=Path, help='Save the complete final JSON result to a new file')
         if name == 'screenshot': command.add_argument('--path', required=True)
         if name == 'type-text': command.add_argument('--text', required=True); command.add_argument('--submit', action='store_true')
         if name == 'tap':
@@ -293,8 +294,8 @@ def main(argv=None):
             from .metadata import app_info
             emit({'ok': True, 'result': app_info(get_backend(options.device), options.device, options.app)})
             return 0
-        if options.command in ('ui-tree', 'screenshot', 'tap', 'type-text'):
-            operation = {'ui-tree': 'ui.tree', 'screenshot': 'screen.screenshot', 'tap': 'ui.tap', 'type-text': 'input.text'}[options.command]
+        if options.command in ('ui-screen', 'ui-tree', 'screenshot', 'tap', 'type-text'):
+            operation = {'ui-screen': 'ui.screen', 'ui-tree': 'ui.tree', 'screenshot': 'screen.screenshot', 'tap': 'ui.tap', 'type-text': 'input.text'}[options.command]
             arguments = {key: getattr(options, key) for key in ('app', 'path', 'ref', 'x', 'y', 'text', 'submit') if getattr(options, key, None) is not None}
             validate_request(operation, arguments)
             value = dispatch(get_backend(options.device), options.device, operation, arguments)
@@ -310,7 +311,8 @@ def main(argv=None):
                 if not 0 < options.timeout <= 300:
                     raise QAError('invalid_argument', 'timeout must be greater than zero and at most 300 seconds')
                 with process_deadline(options.timeout):
-                    value = observe(dispatch(backend, options.device, 'ui.tree', {'app': options.app} if options.app else {}), selector)
+                    arguments = {key: value for key, value in dict(selector, app=options.app).items() if value}
+                    value = observe(dispatch(backend, options.device, 'ui.screen', arguments), selector)
             else:
                 mode = 'absent' if options.command == 'assert-not-visible' else 'present' if options.command == 'wait-for-element' else 'visible'
                 value = wait_for(backend, selector, options.app, mode, options.timeout, options.interval)

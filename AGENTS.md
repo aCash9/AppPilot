@@ -15,3 +15,6 @@
 - Preserve bounded semantic ref recovery: retry only explicit pre-action stale rejection with unique identifier/type; never replay runner crashes. Report context comes from recorded evidence; cleanup_authorized is metadata, not deletion or expanded authorization.
 
 - AppPilot is distributed as the self-contained skills/app-pilot folder. Keep generated state/builds in the host cache, never in the installable skill. Keep private until the owner selects publication/license terms. Run scripts/check_release.py and the focused/full test checks before a release; do not claim hosted CI or every agent was tested from local packaging checks.
+
+- Route normal waits through selector-scoped ui.screen. Presence within viewport geometry is not confirmed occlusion visibility; zero-match queries require a completed nonempty source hierarchy to establish viewport accessibility nonvisibility.
+- Bound read-only native phases from the host; snapshot APIs may block before traversal. Use immutable snapshots for tree collection, retain explicit truncation/phase errors, and never replay mutations after a timeout.

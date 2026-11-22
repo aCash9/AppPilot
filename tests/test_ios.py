@@ -56,7 +56,7 @@ class IOSTests(unittest.TestCase):
         source = Path(self.tmp.name) / 'built.xctestrun'
         source.write_bytes(plistlib.dumps({'Tests': {'TestBundlePath': '__TESTROOT__/Tests.xctest'}}))
         copied = []
-        def invoke(argv, timeout):
+        def invoke(argv, timeout, **kwargs):
             self.assertEqual(argv[argv.index('-destination') + 1], 'platform=iOS Simulator,id=SIM-ID')
             self.assertEqual(argv[argv.index('-destination-timeout') + 1], '30')
             config_path = Path(argv[argv.index('-xctestrun') + 1])
@@ -194,7 +194,7 @@ class IOSTests(unittest.TestCase):
         source = Path(self.tmp.name) / 'built.xctestrun'
         source.write_bytes(plistlib.dumps({'Tests': {'TestBundlePath': '__TESTROOT__/Tests.xctest'}}))
         captured = []
-        def invoke(argv, timeout):
+        def invoke(argv, timeout, **kwargs):
             config_path = Path(argv[argv.index('-xctestrun') + 1])
             encoded = plistlib.loads(config_path.read_bytes())['Tests']['EnvironmentVariables']['APP_PILOT_REQUEST']
             request = json.loads(base64.b64decode(encoded))
@@ -228,7 +228,7 @@ class IOSTests(unittest.TestCase):
         import plistlib
         source = Path(self.tmp.name) / 'built.xctestrun'
         source.write_bytes(plistlib.dumps({'Tests': {'TestBundlePath': '__TESTROOT__/Tests.xctest'}}))
-        def invoke(argv, timeout):
+        def invoke(argv, timeout, **kwargs):
             path = Path(argv[argv.index('-xctestrun') + 1])
             encoded = plistlib.loads(path.read_bytes())['Tests']['EnvironmentVariables']['APP_PILOT_REQUEST']
             request = json.loads(base64.b64decode(encoded))
@@ -271,3 +271,31 @@ class IOSTests(unittest.TestCase):
             result = self.backend.execute('input.text', {'app': 'dev.apppilot.fixture', 'text': 'hello'})
         self.assertEqual(result['performed'], 'input.text')
 
+
+class InspectionWatchdogTests(unittest.TestCase):
+    @patch('app_pilot.ios.run')
+    def test_inspection_timeout_keeps_phase_and_never_retries(self, run):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory); source=root/'run.xctestrun'
+            import plistlib
+            source.write_bytes(plistlib.dumps({'Tests':{'TestBundlePath':'Tests.xctest'}}))
+            backend=Backend('SIM',root); backend.xctestrun=source
+            run.side_effect=QAError('timeout','stuck',{'phase':'snapshot','native_progress':['APP_PILOT_PHASE:snapshot']})
+            with self.assertRaises(QAError) as failure:
+                backend.native('ui.screen',{'app':'org.qa','identifier':'save'})
+            self.assertEqual(failure.exception.code,'inspection_timeout')
+            self.assertEqual(failure.exception.details['phase'],'snapshot')
+            self.assertIn('snapshot',run.call_args.kwargs['phase_timeouts'])
+            self.assertEqual(run.call_count,1)
+            self.assertEqual(list(root.glob('*.xctestrun')),[source])
+
+    @patch('app_pilot.ios.run')
+    def test_complete_zero_match_inspection_is_available_not_driver_failure(self, run):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory); source=root/'run.xctestrun'
+            import plistlib, base64
+            source.write_bytes(plistlib.dumps({'Tests':{'TestBundlePath':'Tests.xctest'}}))
+            backend=Backend('SIM',root); backend.xctestrun=source
+            run.return_value='APP_PILOT_RESULT:'+base64.b64encode(json.dumps({'scope':'viewport','inspection_complete':True,'inspected_count':3,'elements':[]}).encode()).decode()
+            result=backend.native('ui.screen',{'app':'org.qa','identifier':'missing'})
+            self.assertEqual(result['tree_status'],'available')

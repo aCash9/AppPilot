@@ -39,7 +39,7 @@ class QAError(Exception):
         return result
 
 
-def run(argv, timeout=30, binary=False):
+def run(argv, timeout=30, binary=False, phase_timeouts=None):
     """No shell interpolation, bounded execution and no success on failed commands."""
     if not argv or any(not isinstance(arg, (str, os.PathLike)) or '\0' in str(arg) for arg in argv):
         raise QAError('invalid_argument', 'Process arguments must be nonempty strings without NUL')
@@ -62,6 +62,16 @@ def run(argv, timeout=30, binary=False):
         candidate = root / 'platform-tools' / ('adb.exe' if os.name == 'nt' else 'adb')
         if candidate.is_file():
             argv[0] = str(candidate)
+    if phase_timeouts is not None and (not isinstance(phase_timeouts, dict) or not phase_timeouts or
+            any(not isinstance(key, str) or isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value <= 0 for key, value in phase_timeouts.items())):
+        raise QAError('invalid_argument', 'Phase budgets must be positive finite seconds')
+    phase = 'startup'
+    seen_markers = 0
+    phase_started = time.monotonic()
+    overall_deadline = phase_started + timeout
+    phase_deadline = phase_started + (phase_timeouts or {}).get(phase, timeout)
+    partial_stdout = b''
     process = None
     def terminate_owned_process():
         if process is None:
@@ -82,12 +92,41 @@ def run(argv, timeout=30, binary=False):
         process = subprocess.Popen([str(arg) for arg in argv], stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    start_new_session=(os.name == 'posix'))
-        stdout, stderr = process.communicate(timeout=timeout)
+        if not phase_timeouts:
+            stdout, stderr = process.communicate(timeout=timeout)
+        else:
+            while True:
+                remaining = min(overall_deadline, phase_deadline) - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout, output=partial_stdout)
+                try:
+                    stdout, stderr = process.communicate(timeout=min(.1, remaining))
+                    break
+                except subprocess.TimeoutExpired as pending:
+                    partial_stdout = pending.stdout or b''
+                    markers = re.findall(rb'(?m)^APP_PILOT_PHASE:([a-z_]+)\r?\n', partial_stdout)
+                    for marker in markers[seen_markers:]:
+                        name = marker.decode('ascii')
+                        if name in phase_timeouts:
+                            phase = name
+                            phase_started = time.monotonic()
+                            phase_deadline = phase_started + phase_timeouts[name]
+                    seen_markers = len(markers)
     except FileNotFoundError:
         raise QAError('tool_missing', 'Required host tool is missing: ' + Path(argv[0]).name)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as error:
+        timed_out_at = time.monotonic()
         terminate_owned_process()
-        raise QAError('timeout', Path(argv[0]).name + ' exceeded its execution time limit; inspect target state before retrying')
+        # Retain only helper phase markers on timeouts, without retaining UI values.
+        markers = []
+        if Path(argv[0]).name == 'xcodebuild' or phase_timeouts:
+            markers = [line for line in (error.stdout or b'').decode('utf-8', 'replace').splitlines()
+                       if line.startswith(('APP_PILOT_PROGRESS:', 'APP_PILOT_PHASE:'))][-5:]
+        details = {'native_progress': markers} if markers else {}
+        if phase_timeouts:
+            details.update(phase=phase, phase_elapsed_ms=round((timed_out_at - phase_started) * 1000),
+                           budget_seconds=phase_timeouts.get(phase), deadline='overall' if timed_out_at >= overall_deadline else 'phase')
+        raise QAError('timeout', Path(argv[0]).name + ' exceeded its execution time limit; inspect target state before retrying', details or None)
     except KeyboardInterrupt:
         terminate_owned_process()
         raise
@@ -138,7 +177,7 @@ def atomic_json(path, value):
 FIELDS = {
     'device.info': (),
     'apps.list': (), 'apps.foreground': (), 'apps.launch': ('app',), 'apps.terminate': ('app',),
-    'ui.tree': (), 'ui.tap': (), 'ui.double_tap': (), 'ui.long_press': (),
+    'ui.tree': (), 'ui.screen': (), 'ui.tap': (), 'ui.double_tap': (), 'ui.long_press': (),
     'ui.drag': (), 'ui.swipe': (), 'ui.pinch': (), 'ui.gesture': ('actions',),
     'screen.size': (), 'screen.screenshot': ('path',),
     'input.text': ('text',), 'input.fill': ('text',), 'input.button': ('button',), 'input.keys': ('keys',),
@@ -168,7 +207,7 @@ def validate_request(operation, args):
     for key in FIELDS[operation]:
         if key not in args:
             raise QAError('invalid_argument', operation + ' requires ' + key)
-    for key in ('app', 'path', 'remote', 'text', 'button', 'url', 'id', 'expression', 'selector'):
+    for key in ('app', 'path', 'remote', 'text', 'button', 'url', 'id', 'expression', 'selector', 'identifier'):
         if key in args and (not isinstance(args[key], str) or '\0' in args[key]):
             raise QAError('invalid_argument', key + ' must be text without NUL')
     for key in ('app', 'path', 'button', 'url', 'id'):
@@ -197,6 +236,8 @@ def validate_request(operation, args):
         raise QAError('invalid_argument', 'Swipe direction must be up, down, left or right')
     if operation == 'orientation.set' and args['orientation'] not in ('portrait', 'landscape', 'landscape-left', 'landscape-right', 'portrait-upside-down'):
         raise QAError('invalid_argument', 'Unknown orientation')
+    if operation == 'ui.screen' and 'exact' in args and not isinstance(args['exact'], bool):
+        raise QAError('invalid_argument', 'exact must be a boolean')
     if 'submit' in args and not isinstance(args['submit'], bool):
         raise QAError('invalid_argument', 'submit must be a boolean')
     if 'allow_custom_scheme' in args and not isinstance(args['allow_custom_scheme'], bool):
