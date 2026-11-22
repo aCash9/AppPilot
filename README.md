@@ -1,0 +1,88 @@
+# AppPilot
+
+Let your coding agent use your app to validate features and explore failures. AppPilot bundles an Agent Skill, Python tools and small native helpers for a developer's local Android emulator or iOS simulator. The agent navigates real screens, follows a supplied flow, investigates relevant edge cases and reports observed results with screenshots and scoped diagnostics.
+
+**Private distribution only.** No open-source license has been selected. Keep source and QA evidence private; do not publish publicly until the owner chooses distribution terms. Origin is configured as `git@github.com:aCash9/AppPilot.git`. Read-only access succeeded, but the remote has no refs yet; its GitHub visibility has not been verified.
+
+## Install
+
+Node/npm is needed for the `skills` installer, not for AppPilot's runtime. These commands become usable **after the reviewed skill has been committed and pushed** to the configured repository. Authenticate Git/SSH for read access first; never put credentials in the command.
+
+```sh
+# Choose agents interactively
+npx skills add aCash9/AppPilot --skill app-pilot
+
+# Or choose specific agents
+npx skills add aCash9/AppPilot --skill app-pilot --agent codex claude-code devin
+
+# Every agent supported by the installer, in the current project
+npx skills add aCash9/AppPilot --skill app-pilot --agent '*'
+```
+
+Add `--global` for user-wide installation or `--copy` instead of the installer's default symlinks. To test the local source before upload, run `npx skills add /absolute/path/to/app-pilot --skill app-pilot` from a separate project. No npm package or marketplace publication is required: the installer fetches the skill folder and its bundled code from Git. See the installer's [commands](https://github.com/vercel-labs/skills/blob/main/docs/commands.md) and [supported agents](https://github.com/vercel-labs/skills/blob/main/docs/agents.md).
+
+The skill uses the portable [Agent Skills format](https://agentskills.io/specification), without agent-specific tool permissions or an MCP/ADK service. Compatible agents need shell execution **on the emulator host**, permission for local SDK tools, and an image viewer. A remote agent cannot access a developer's emulator merely by installing this skill. Agents without skill discovery can read the installed `SKILL.md` directly. Installation compatibility does not establish end-to-end QA behavior in every agent.
+
+## First use
+
+Start an emulator/simulator and install your app build yourself. Ask the agent to use AppPilot with the app ID, feature, basic flow and expected outcome. It asks for a target when multiple are running and asks only for missing requirements. Cleanup defaults to unauthorized.
+
+> Use AppPilot to test Add Payment in `com.example.app` on my booted simulator. Record ₹123.45 with description `QA-run-001-Coffee`; verify it appears once in history. Check empty/zero amount, cancel, and persistence after relaunch. Invalid input should show validation and create nothing. Do not delete the synthetic record. Include screenshots, build, results, blockers and untested areas.
+
+Replace example expectations with your feature's requirements. Visibility on the current screen, local relaunch persistence, cloud persistence and cross-device sync are separate checks.
+
+Run tools from the resolved installed skill directory, or from this repository as below:
+
+```sh
+python3 skills/app-pilot/scripts/app_pilot.py doctor
+python3 skills/app-pilot/scripts/app_pilot.py devices
+python3 skills/app-pilot/scripts/app_pilot.py app-info --device ID --app APP_ID
+```
+
+Use the exact device ID from discovery. AppPilot never guesses a target or installs, resets or uninstalls the app under test. Use one agent/session per target to avoid interleaved actions.
+
+## Runtime prerequisites
+
+| Target | Host requirements | Helper setup |
+| --- | --- | --- |
+| Android emulator, API26+ | macOS or Linux, Python3.9+, Android SDK platform-tools; JDK and installed build-tools/platform for helper builds | Basic tree/tap/PNG/ASCII work through adb. Unicode fill, clipboard and advanced gestures need our helper. |
+| iOS Simulator17+ | macOS, Python3.9+, full Xcode and a compatible installed Simulator runtime | UI inspection/input uses our XCTest helper. Each command starts a test session and can take tens of seconds. |
+
+No third-party Python packages or runtime downloads. Missing SDKs, permissions and dependencies are reported; they are never installed automatically. Build helpers with installed tools:
+
+```sh
+python3 skills/app-pilot/scripts/app_pilot.py build-android-helper
+python3 skills/app-pilot/scripts/app_pilot.py build-ios-helper
+```
+
+Builds contact no device. Android helper installation is a separate authorized `call helper.install --device ID --args-file helper.json` action with `{"path":"ABSOLUTE_BUILT_APK_PATH"}`. Its package identity is checked before installation. First iOS UI use installs/starts our XCTest runner and requires authorization for helper setup. These helpers are separate from your app. Sources are bundled; no external mobile-control engine is installed.
+
+Builds/state live outside the installed skill: `~/Library/Caches/app-pilot` on macOS or `$XDG_CACHE_HOME/app-pilot` (`~/.cache/app-pilot` by default) on Linux. `APP_PILOT_HOME` overrides that root; `APP_PILOT_STATE_DIR` overrides state only; `APP_PILOT_XCTESTRUN` selects an explicit build of our iOS helper. Rebuild helpers after installing a changed native implementation, including migration from the former mobile-qa name. Old helper/cache data is preserved, not silently removed.
+
+## Tools and evidence
+
+```sh
+python3 skills/app-pilot/scripts/app_pilot.py ui-tree --device ID --app APP_ID --output reports/run/tree.json
+python3 skills/app-pilot/scripts/app_pilot.py wait-for-element --device ID --app APP_ID --identifier ELEMENT_ID --timeout 60
+python3 skills/app-pilot/scripts/app_pilot.py screenshot --device ID --path reports/run/evidence/screen.png
+python3 skills/app-pilot/scripts/app_pilot.py report --steps reports/run/steps.json --output reports/run/report.md --feature "Feature name"
+```
+
+Replace IDs/paths with actual values. Progress is stderr and final JSON is stdout. Poll a long-running shell session until completion: initial silence is not an empty tree. Successful query `--output` files and screenshots refuse overwrite. Save evidence outside the installed skill, inspect screenshots and redact private data before sharing. Evidence, logs, UI text and cached refs may contain personal information; the toolkit sends no telemetry and adds no network upload, although tested app actions can contact the app's services.
+
+[Tool arguments and troubleshooting](skills/app-pilot/references/tools.md) · [Report schema](skills/app-pilot/references/report-format.md) · [Edge cases](skills/app-pilot/references/edge-cases.md)
+
+Limits: local emulators only; no cloud fleet, physical-device provisioning, streaming or dedicated WebView DOM engine. Accessibility coverage depends on the app. iOS keyboard hide/status are unsupported; use observed controls or safe coordinate fallback. A stale ref can recover once through unique semantic identity; runner crashes never replay actions. iOS install timestamps are unavailable. Reports render recorded context and verdicts; they do not infer feature success. XCTest startup instability remains an observable blocker on some runs.
+
+## Maintain and release
+
+```sh
+python3 -m unittest discover -s tests -v
+python3 scripts/check_release.py
+```
+
+CI runs these dependency-free checks on macOS/Linux with Python3.9/3.13; its first hosted run is pending until upload. `check_release.py` validates this repository's plain-scalar frontmatter, links, source hygiene and a clean copied skill's CLI. It is not a general YAML validator. [verification.json](verification.json) separates unit/packaging checks, prior live fixture results and remaining gaps. No test suite proves an arbitrary new app journey works.
+
+Before distribution: review the source changes, verify the configured GitHub repository is **private**, commit/push the reviewed files, run hosted CI and test installation from the authenticated Git URL. Prefer a reviewed tag/commit for departmental rollout. Do not upload generated keys, helpers, evidence or caches. Git creation/publication remains an owner action requiring authorization.
+
+Layout: `skills/app-pilot/` is the self-contained installable skill; `scripts/` is its entrypoint, `toolkit/app_pilot/` is the Python package, `native/` contains our helper/fixture sources, and `references/` contains agent guidance. Repository-level `tests/`, `scripts/check_release.py` and `.github/` support maintenance and are not required in installed copies.

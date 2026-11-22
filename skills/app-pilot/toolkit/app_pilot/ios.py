@@ -1,0 +1,336 @@
+"""Original iOS adapter using Apple's installed tools and bundled XCTest source."""
+import base64
+import binascii
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import plistlib
+import re
+import tempfile
+import sys
+from .core import QAError, run, atomic_json, write_artifact, validate_request, FIELDS
+
+UI_OPS = ('ui.tree', 'ui.tap', 'ui.double_tap', 'ui.long_press', 'ui.drag', 'ui.swipe', 'ui.pinch', 'screen.size', 'input.fill', 'input.text', 'input.button', 'apps.foreground')
+COMMON = ('apps.list', 'apps.launch', 'apps.terminate', 'screen.screenshot', 'open_url', 'orientation.get', 'orientation.set', 'location.set', 'location.clear', 'clipboard.get', 'clipboard.set')
+CAPABILITIES_SIM = {op: {'supported': True, 'notes': 'Apple simctl; XCTest build required for UI/orientation/clipboard.set.'} for op in COMMON + UI_OPS + ('logs.get',)}
+CAPABILITIES_SIM.update({op: {'supported': True, 'notes': 'Host diagnostic reports scoped to selected simulator UUID; absence is inconclusive'} for op in ('crashes.list', 'crashes.get')})
+
+
+def discover(include_physical=False):
+    if include_physical:
+        raise QAError('unsupported', 'Only local iOS simulators are supported')
+    found = []
+    failures = []
+    try:
+        data = json.loads(run(['xcrun', 'simctl', 'list', 'devices', 'available', '--json']))
+        for group in data.get('devices', {}).values():
+            for item in group:
+                found.append(dict(id='ios-sim:' + item['udid'], platform='ios', name=item['name'], state=item['state'], kind='simulator'))
+    except QAError as error:
+        failures.append(str(error))
+    if failures:
+        raise QAError('discovery_failed', 'Apple simulator discovery failed', {'errors': failures})
+    return found
+
+
+class Backend:
+    def __init__(self, device, state_dir):
+        self.device = device
+        self.state_dir = Path(state_dir)
+
+    def sim(self, command, *args):
+        return run(['xcrun', 'simctl', command, self.device, *map(str, args)])
+
+    def native(self, op, args, _refreshed=False):
+        source = os.environ.get('APP_PILOT_XCTESTRUN') or getattr(self, 'xctestrun', None)
+        if not source:
+            raise QAError('setup_required', 'Build native/ios original XCTest helper; set APP_PILOT_XCTESTRUN to the resulting .xctestrun file. See native/ios/README.md.')
+        source = Path(source).expanduser().resolve()
+        try:
+            with source.open('rb') as handle:
+                config = plistlib.load(handle)
+        except (OSError, plistlib.InvalidFileException) as error:
+            raise QAError('setup_required', 'Cannot read configured XCTest run file: ' + str(error)) from error
+        request_args = dict(args)
+        cached = {}
+        cache_path = self.state_dir / 'ios-refs' / (hashlib.sha256(self.device.encode()).hexdigest()[:20] + '.json')
+        if any(key in args for key in ('ref', 'from_ref', 'to_ref')):
+            try:
+                cached = json.loads(cache_path.read_text())
+            except (OSError, ValueError):
+                cached = {}
+            if cached.get('app') == args.get('app'):
+                for key in ('ref', 'from_ref', 'to_ref'):
+                    node = cached.get('refs', {}).get(args.get(key))
+                    if node:
+                        request_args[key + '_identifier'] = node.get('identifier', '')
+                        request_args[key + '_label'] = node.get('label', '')
+        request = {'op': op, 'args': request_args}
+        if op == 'journey':
+            steps = args.get('steps')
+            if not isinstance(steps, list) or not 1 <= len(steps) <= 100:
+                raise QAError('invalid_argument', 'Native journey requires 1..100 steps.')
+            delays = []
+            allowed = set(UI_OPS) | {'orientation.get', 'orientation.set', 'clipboard.set', 'apps.terminate', 'screen.screenshot'}
+            for step in steps:
+                if not isinstance(step, dict) or step.get('op') not in allowed:
+                    raise QAError('invalid_argument', 'Journey supports only original native operations, without nesting.')
+                validate_request(step['op'], step.get('args', {}))
+                delay = step.get('delay_ms', 0)
+                if isinstance(delay, bool) or not isinstance(delay, int) or not 0 <= delay <= 10000:
+                    raise QAError('invalid_argument', 'Native journey delays must be integer 0..10000ms.')
+                delays.append(delay)
+            if sum(delays) > 60000:
+                raise QAError('invalid_argument', 'Native journey total delay exceeds 60000ms.')
+            request = {'op': op, 'args': {}, 'steps': steps}
+        payload = base64.b64encode(json.dumps(request, ensure_ascii=False).encode()).decode()
+        count = 0
+        def patch(node):
+            nonlocal count
+            if isinstance(node, dict):
+                if 'TestBundlePath' in node:
+                    node.setdefault('EnvironmentVariables', {})['APP_PILOT_REQUEST'] = payload
+                    count += 1
+                for child in node.values():
+                    patch(child)
+            elif isinstance(node, list):
+                for child in node:
+                    patch(child)
+        patch(config)
+        if not count:
+            raise QAError('setup_required', 'Configured xctestrun contains no test target.')
+        # Keep __TESTROOT__ relative references anchored at the original products.
+        with tempfile.NamedTemporaryFile(suffix='.xctestrun', dir=source.parent, delete=False) as handle:
+            target = Path(handle.name)
+            plistlib.dump(config, handle)
+        command_error = None
+        try:
+            print('app-pilot: XCTest is running (up to 180s). Wait/poll the host process for final JSON; no immediate stdout is not an empty tree.', file=sys.stderr, flush=True)
+            output = run(['xcodebuild', 'test-without-building', '-xctestrun', str(target), '-destination', 'platform=iOS Simulator,' + 'id=' + self.device, '-destination-timeout', '30', '-only-testing:AppPilotTests/AppPilotTests/testCommand', '-parallel-testing-enabled', 'NO'], timeout=180)
+        except QAError as error:
+            command_error = error
+            output = (error.details or {}).get('stdout', '')
+        finally:
+            target.unlink(missing_ok=True)
+        matches = re.findall(r'APP_PILOT_RESULT:([A-Za-z0-9+/=]+)', output)
+        if not matches:
+            details = {'operation': op, 'device': self.device, 'action_outcome': 'unknown; do not replay mutations',
+                       'next_step': 'Inspect runner output and simulator readiness; try a read-only ui.tree before resuming',
+                       'output_tail': output[-4000:]}
+            if command_error is not None:
+                details['cause'] = command_error.as_dict()
+            raise QAError('xctest_no_result', 'XCTest exited without a helper result; the action may have run.', details)
+        try:
+            result = json.loads(base64.b64decode(matches[-1], validate=True))
+        except (ValueError, binascii.Error) as error:
+            raise QAError('driver_error', 'Native helper returned a malformed result.') from error
+        if not isinstance(result, dict):
+            raise QAError('driver_error', 'Native helper result must be an object.')
+        if 'error' in result:
+            # The helper rejects stale refs before acting. Recover only exact,
+            # unique semantic identity; never replay a crash or a partial journey.
+            if (not _refreshed and 'stale' in str(result['error']).lower()
+                    and op in ('ui.tap', 'ui.double_tap', 'ui.long_press', 'input.fill', 'input.text')
+                    and cached.get('app') == args.get('app')):
+                old = cached.get('refs', {}).get(args.get('ref'), {})
+                if old.get('identifier'):
+                    tree = self.native('ui.tree', {'app': args['app']})
+                    matches = [node for node in tree['elements'] if node.get('identifier') == old['identifier']
+                               and node.get('type') == old.get('type')]
+                    if len(matches) == 1:
+                        refreshed = dict(args, ref=matches[0]['ref'])
+                        recovered = self.native(op, refreshed, _refreshed=True)
+                        recovered['ref_recovery'] = 'One stale-ref refresh using unique identifier and type'
+                        return recovered
+            details = {key: result[key] for key in ('results', 'failed_index') if key in result} or None
+            raise QAError(result.get('code', 'driver_error'), result['error'], details)
+        if command_error is not None:
+            raise command_error
+        if op == 'ui.tree':
+            if not isinstance(result.get('elements'), list):
+                raise QAError('driver_error', 'Native UI result has no elements array; this is not an empty accessibility tree')
+            result['tree_status'] = 'available' if result['elements'] else 'unavailable'
+            result['diagnostics'] = {'source': 'XCTest', 'app': args.get('app'), 'element_count': len(result['elements']),
+                                     'next_step': 'Use a bounded wait/retry and inspect a screenshot if no elements are returned'}
+            atomic_json(cache_path, {'app': args.get('app'), 'refs': {node['ref']: node for node in result.get('elements', []) if isinstance(node, dict) and 'ref' in node}})
+        return result
+
+
+    def scoped_crashes(self):
+        root = Path.home() / 'Library/Logs/DiagnosticReports'
+        files = [p for base in (root, root / 'Retired') for p in base.glob('*') if not p.is_symlink() and p.is_file() and p.suffix in ('.ips', '.crash')]
+        reports = []
+        for path in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)[:500]:
+            if path.stat().st_size > 4 * 1024 * 1024:
+                continue
+            content = path.read_text(errors='replace')
+            if self.device.lower() in content.lower():
+                reports.append((path.resolve(), content))
+        return reports
+
+    def execute(self, op, args):
+        if op not in FIELDS:
+            raise QAError('unsupported', 'Operation is outside local feature-QA scope: ' + op)
+        if op == 'input.text' and 'ref' in args:
+            raise QAError('unsupported', 'input.text uses the focused field; tap a fresh ref first or use input.fill with a ref')
+        if op in ('crashes.list', 'crashes.get'):
+            reports = self.scoped_crashes()
+            if args.get('app'):
+                app = args['app']
+                if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', app):
+                    raise QAError('invalid_argument', 'Crash app filter requires a bundle ID')
+                def matches_app(content):
+                    try:
+                        header, end = json.JSONDecoder().raw_decode(content.lstrip())
+                        if header.get('bundleID') == app or header.get('bundleInfo', {}).get('CFBundleIdentifier') == app:
+                            return True
+                        rest = content.lstrip()[end:].lstrip()
+                        body = json.loads(rest) if rest else {}
+                        return body.get('bundleInfo', {}).get('CFBundleIdentifier') == app
+                    except (ValueError, AttributeError):
+                        match = re.search(r'^Identifier:\s*(\S+)\s*$', content, re.MULTILINE)
+                        return bool(match and match.group(1) == app)
+                reports = [(path, content) for path, content in reports if matches_app(content)]
+            if op == 'crashes.list':
+                return {'crashes': [{'id': str(path), 'name': path.name} for path, _ in reports[:int(args.get('limit', 50))]],
+                        'app': args.get('app'), 'message': 'Matching scoped crash reports found' if reports else 'No matching app crash report found in available scoped reports',
+                        'scope': 'Host diagnostic reports containing the exact selected simulator UUID; absence is not proof of no crash.'}
+            selected = Path(args['id']).expanduser().resolve()
+            for path, content in reports:
+                if path == selected:
+                    return {'id': str(path), 'text': content, 'simulator': self.device}
+            raise QAError('invalid_argument', 'Crash ID must be a report scoped to this simulator from crashes.list.')
+        if op == 'apps.list':
+            raw = self.sim('listapps')
+            try:
+                apps = plistlib.loads(raw.encode())
+            except plistlib.InvalidFileException:
+                # simctl emits Apple's OpenStep plist, unsupported by plistlib.
+                # Convert with macOS's installed plutil, never a shell parser.
+                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', suffix='.plist', delete=False) as handle:
+                    handle.write(raw)
+                    path = Path(handle.name)
+                try:
+                    apps = json.loads(run(['plutil', '-convert', 'json', '-o', '-', str(path)]))
+                finally:
+                    path.unlink(missing_ok=True)
+            return {'apps': apps}
+        if op == 'apps.launch':
+            app = args['app']
+            return {'output': self.sim('launch', app)}
+        if op == 'apps.foreground' and not args.get('app'):
+            listing = self.execute('apps.list', {})
+            apps = listing.get('apps', listing.get('installedApps', {}))
+            if isinstance(apps, dict):
+                candidates = list(apps)
+            elif isinstance(apps, list):
+                candidates = [item.get('bundleIdentifier') or item.get('bundleID') or item.get('bundleId') for item in apps if isinstance(item, dict)]
+            else:
+                raise QAError('driver_error', 'Apple app inventory has an unrecognized shape.')
+            candidates = sorted({value for value in candidates if isinstance(value, str) and value and not value.startswith('org.apppilot.')})
+            if not candidates or len(candidates) > 256:
+                raise QAError('unsupported', 'Foreground discovery requires1..256 installed candidates; pass app to check a specific bundle ID.')
+            return self.native(op, dict(args, candidate_apps=candidates))
+        if op == 'apps.terminate':
+            return {'output': self.sim('terminate', args['app'])}
+        if op == 'open_url':
+            return {'output': self.sim('openurl', args['url'])}
+        if op.startswith('location.'):
+            if op.endswith('clear'):
+                return {'output': self.sim('location', 'clear')}
+            latitude, longitude = float(args['latitude']), float(args['longitude'])
+            if not math.isfinite(latitude) or not math.isfinite(longitude) or not -90 <= latitude <= 90 or not -180 <= longitude <= 180:
+                raise QAError('invalid_argument', 'Latitude/longitude outside valid range.')
+            return {'output': self.sim('location', 'set', f'{latitude},{longitude}')}
+        if op == 'clipboard.get':
+            return {'text': self.sim('pbpaste')}
+        if op == 'screen.screenshot':
+            path = Path(args['path']).expanduser().absolute()
+            image_format = str(args.get('format', 'png')).lower()
+            if image_format == 'jpg':
+                image_format = 'jpeg'
+            if image_format not in ('png', 'jpeg'):
+                raise QAError('invalid_argument', 'Screenshot format must be png or jpeg.')
+            suffixes = ('.png',) if image_format == 'png' else ('.jpg', '.jpeg')
+            if path.suffix.lower() not in suffixes:
+                raise QAError('invalid_argument', 'Screenshot extension must match requested format.')
+            if path.exists():
+                raise QAError('invalid_argument', 'Refusing to overwrite existing screenshot.')
+            transformed = image_format == 'jpeg' or any(key in args for key in ('clip', 'scale', 'max_size', 'maxSize', 'quality'))
+            if transformed:
+                options = dict(args, format=image_format)
+                if 'maxSize' in options:
+                    options['max_size'] = options.pop('maxSize')
+                if 'scale' in options and (isinstance(options['scale'], bool) or not isinstance(options['scale'], (int, float)) or not math.isfinite(options['scale']) or not 0 < options['scale'] <= 1):
+                    raise QAError('invalid_argument', 'Screenshot scale must be finite and (0,1].')
+                for key, low, high in (('quality', 1, 100), ('max_size', 1, 100000)):
+                    if key in options and (isinstance(options[key], bool) or not isinstance(options[key], int) or not low <= options[key] <= high):
+                        raise QAError('invalid_argument', key + ' outside supported integer range.')
+                if 'clip' in options:
+                    clip = options['clip']
+                    if isinstance(clip, str):
+                        try:
+                            clip = [float(value) for value in clip.split(',')]
+                        except ValueError:
+                            raise QAError('invalid_argument', 'clip must be x,y,width,height.')
+                    if not isinstance(clip, list) or len(clip) != 4 or any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in clip) or clip[0] < 0 or clip[1] < 0 or clip[2] <= 0 or clip[3] <= 0:
+                        raise QAError('invalid_argument', 'clip must be four finite screen-point values with positive size.')
+                    options['clip'] = clip
+                result = self.native(op, options)
+                try:
+                    data = base64.b64decode(result.get('data_base64', ''), validate=True)
+                except (ValueError, binascii.Error) as error:
+                    raise QAError('driver_error', 'Native screenshot returned invalid image encoding.') from error
+                valid = data.startswith(b'\x89PNG\r\n\x1a\n') if image_format == 'png' else data.startswith(b'\xff\xd8\xff') and data.endswith(b'\xff\xd9')
+                if not valid:
+                    raise QAError('driver_error', 'Native screenshot data does not match requested image format.')
+                saved = write_artifact(path, data)
+                return dict({key: value for key, value in result.items() if key != 'data_base64'}, path=saved)
+            with tempfile.TemporaryDirectory(prefix='app-pilot-capture-') as temporary:
+                capture = Path(temporary) / 'screen.png'
+                self.sim('io', 'screenshot', capture)
+                if not capture.is_file() or not capture.stat().st_size:
+                    raise QAError('driver_error', 'Capture produced no nonempty screenshot')
+                data = capture.read_bytes()
+                if not data.startswith(b'\x89PNG\r\n\x1a\n'):
+                    raise QAError('driver_error', 'Screenshot file is not a PNG')
+                write_artifact(path, data)
+            if not path.is_file() or not path.stat().st_size:
+                raise QAError('driver_error', 'Capture produced no nonempty screenshot file.')
+            with path.open('rb') as image:
+                if image.read(8) != b'\x89PNG\r\n\x1a\n':
+                    raise QAError('driver_error', 'Screenshot file is not a PNG.')
+            return {'path': str(path)}
+        if op == 'logs.get':
+            seconds = max(1, min(int(args.get('seconds', 60)), 3600))
+            if args.get('filters') or args.get('filter'):
+                raise QAError('unsupported', 'Use app=BUNDLE_ID for scoped simulator logs; arbitrary filters are not silently ignored')
+            if args.get('app'):
+                from .metadata import app_info
+                info = app_info(self, 'ios-sim:' + self.device, args['app'])
+                executable = info.get('executable')
+                if not isinstance(executable, str) or not executable or '/' in executable:
+                    raise QAError('metadata_unavailable', 'Cannot safely scope logs without the app executable name')
+                predicate = 'process == ' + json.dumps(executable, ensure_ascii=False)
+                output = self.sim('spawn', 'log', 'show', '--last', f'{seconds}s', '--style', 'json', '--predicate', predicate, '--info', '--debug')
+                try:
+                    records = json.loads(output)
+                except ValueError as error:
+                    raise QAError('driver_error', 'Simulator log command did not return JSON') from error
+                if not isinstance(records, list):
+                    raise QAError('driver_error', 'Simulator log response is not a record array')
+                records = records[-int(args.get('limit', 200)):]
+                return {'records': records, 'app': args['app'], 'process': executable,
+                        'scope': 'Selected simulator and executable only; extension/XPC processes are not included',
+                        'message': 'Matching app logs found' if records else 'No app logs found in the requested time window'}
+            output = self.sim('spawn', 'log', 'show', '--last', f'{seconds}s', '--style', 'compact')
+            return {'text': '\n'.join(output.splitlines()[-max(1, min(int(args.get('limit', 200)), 10000)):]), 'scope': 'Selected simulator system logs; no app filter supplied'}
+        if op == 'ui.pinch' and 'scale' not in args:
+            raise QAError('invalid_argument', 'Pinch requires an explicit scale.')
+        if op == 'ui.pinch' and any(key in args for key in ('x', 'y')):
+            raise QAError('unsupported', 'Pinch currently targets an app or element ref; arbitrary center coordinates are not implemented.')
+        if op in UI_OPS or op in ('orientation.get', 'orientation.set', 'clipboard.set'):
+            return self.native(op, args)
+        raise QAError('unsupported', 'Unknown iOS operation: ' + op)

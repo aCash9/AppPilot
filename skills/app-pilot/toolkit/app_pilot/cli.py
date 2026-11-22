@@ -1,0 +1,360 @@
+"""One JSON interface for the project's independent mobile tools."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import time
+import uuid
+import subprocess
+from .core import QAError, FIELDS, validate_request, validate_batch
+from .paths import runtime_root, state_root
+
+SKILL = Path(__file__).resolve().parents[2]
+
+
+def emit(value):
+    print(json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2), flush=True)
+
+
+def emit_result(options, value):
+    if getattr(options, 'output', None):
+        from .core import write_artifact
+        write_artifact(options.output, (json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2) + '\n').encode())
+    emit(value)
+
+
+def sdk_path():
+    value = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT')
+    if value:
+        return Path(value).expanduser()
+    if sys.platform == 'darwin':
+        return Path.home() / 'Library/Android/sdk'
+    if os.name == 'nt':
+        return Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'Android/Sdk'
+    return Path.home() / 'Android/Sdk'
+
+
+def doctor():
+    sdk = sdk_path()
+    adb = shutil.which('adb')
+    sdk_adb = sdk / 'platform-tools' / ('adb.exe' if os.name == 'nt' else 'adb')
+    if not adb and sdk_adb.is_file():
+        adb = str(sdk_adb)
+    return {'python': sys.version.split()[0], 'android_sdk': str(sdk),
+            'tools': {'adb': adb, 'xcrun': shutil.which('xcrun'),
+                      'java': shutil.which('java'), 'javac': shutil.which('javac')},
+            'runtime_directory': str(runtime_root()), 'state_directory': str(state_root()),
+            'devices': 'not contacted', 'third_party_python_packages': [],
+            'note': 'Tool presence does not verify device access or native helper readiness'}
+
+
+def get_backend(device):
+    if not isinstance(device, str) or ':' not in device:
+        raise QAError('invalid_device', 'Use an explicit device ID returned by devices')
+    kind, identifier = device.split(':', 1)
+    if kind not in ('android', 'ios-sim') or (kind == 'android' and not re.fullmatch(r'emulator-[0-9]+', identifier)) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}', identifier):
+        raise QAError('invalid_device', 'Unknown platform prefix or invalid device identifier')
+    root = state_root()
+    if kind == 'ios-sim':
+        try:
+            uuid.UUID(identifier)
+        except ValueError:
+            raise QAError('invalid_device', 'Use the exact iOS simulator UUID from devices; aliases and names are refused')
+    state = root / hashlib.sha256(device.encode()).hexdigest()[:20]
+    if kind == 'android':
+        from .android import Backend
+        return Backend(identifier, state)
+    from .ios import Backend
+    backend = Backend(identifier, state)
+    configuration = root / 'ios-helper-simulator.json'
+    if configuration.is_file():
+        try:
+            value = json.loads(configuration.read_text())
+            backend.xctestrun = value['xctestrun']
+        except (OSError, ValueError, KeyError):
+            raise QAError('setup_required', 'Saved iOS helper build configuration is invalid; rebuild the helper')
+    return backend
+
+
+def discover(platform):
+    devices, errors = [], []
+    if platform in ('all', 'android'):
+        from .android import Backend
+        try:
+            devices.extend(Backend.discover())
+        except QAError as error:
+            errors.append({'platform': 'android', **error.as_dict()})
+    if platform in ('all', 'ios'):
+        from . import ios
+        try:
+            devices.extend(ios.discover(include_physical=False))
+        except QAError as error:
+            errors.append({'platform': 'ios', **error.as_dict()})
+    devices = [d for d in devices if (d.get('kind') == 'emulator' and d.get('state') == 'device') or (d.get('kind') == 'simulator' and d.get('state') == 'Booted')]
+    return {'devices': devices, 'errors': errors}
+
+
+def capability_report(platform):
+    from . import android, ios
+    mapping = {'android': android.CAPABILITIES, 'ios-sim': ios.CAPABILITIES_SIM}
+    platforms = {}
+    for name, declared in mapping.items():
+        if platform != 'all' and platform != name:
+            continue
+        platforms[name] = {op: declared.get(op, {'supported': False, 'note': 'Not available; report the affected check as blocked'}) for op in FIELDS}
+        if name == 'ios-sim':
+            platforms[name]['device.info'] = {'supported': True, 'note': 'Selected simulator metadata'}
+    return {'platforms': platforms, 'validation': 'Implementation declarations do not prove a feature passed; inspect runtime evidence'}
+
+
+
+def execute_batch(backend, steps):
+    validate_batch(steps)
+    results = []
+    for index, step in enumerate(steps):
+        delay = step.get('delay_ms', 0)
+        if delay:
+            time.sleep(delay / 1000)
+        if 'operation' not in step:
+            results.append({'index': index, 'ok': True, 'delay_ms': delay})
+            continue
+        try:
+            value = dispatch(backend, getattr(backend, 'qa_device_id', None), step['operation'], step.get('args', {}))
+            results.append({'index': index, 'ok': True, 'result': value})
+        except QAError as error:
+            results.append({'index': index, 'ok': False, 'error': error.as_dict()})
+            return {'ok': False, 'steps': results, 'note': 'Earlier steps were not rolled back'}
+    return {'ok': True, 'steps': results}
+
+
+def dispatch(backend, device, operation, args):
+    validate_request(operation, args)
+    if operation == 'device.info' and isinstance(device, str) and device.startswith('ios-sim:'):
+        from .core import run
+        listing = json.loads(run(['xcrun', 'simctl', 'list', 'devices', '--json']))
+        matches = [item for group in listing.get('devices', {}).values() for item in group if item.get('udid') == backend.device]
+        if len(matches) != 1:
+            raise QAError('device_missing', 'Selected simulator is not in the device inventory')
+        return {'device': matches[0]}
+    if operation == 'logs.get' and args.get('app') and isinstance(device, str) and device.startswith('android:'):
+        args = dict(args)
+        app = args.pop('app')
+        if not isinstance(app, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', app):
+            raise QAError('invalid_argument', 'Log scope requires an app package identifier')
+        filters = args.get('filters', args.get('filter', []))
+        if isinstance(filters, str):
+            filters = [filters]
+        if not isinstance(filters, list):
+            raise QAError('invalid_argument', 'filters must be text or an array of expressions')
+        args['filters'] = filters + ['process=' + app]
+    result = backend.execute(operation, args)
+    if operation == 'ui.tree':
+        if not isinstance(result, dict) or not isinstance(result.get('elements'), list):
+            raise QAError('driver_error', 'UI helper returned no elements array; this is not evidence of an empty tree')
+        result.setdefault('tree_status', 'available' if result['elements'] else 'unavailable')
+        result.setdefault('diagnostics', {'app': args.get('app'), 'element_count': len(result['elements']),
+                                        'next_step': 'Inspect a screenshot and use a bounded wait/retry if no usable elements exist'})
+    return result
+
+
+
+def build_ios_helper(options):
+    if sys.platform != 'darwin' or not shutil.which('xcodebuild'):
+        raise QAError('tool_missing', 'Building the original iOS helper requires full Xcode on macOS')
+    import importlib.util
+    from .core import atomic_json, run
+    root = options.output_dir.expanduser().absolute() if options.output_dir else runtime_root() / 'build/ios' / uuid.uuid4().hex
+    if root.exists() and any(root.iterdir()):
+        raise QAError('artifact_exists', 'Choose a new iOS helper output directory; existing builds are preserved')
+    generator = SKILL / 'native/ios/project.py'
+    spec = importlib.util.spec_from_file_location('qa_ios_project', generator)
+    project = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(project)
+    project.generate(root / 'project')
+    command = ['xcodebuild', 'build-for-testing', '-project', str(root / 'project/AppPilot.xcodeproj'),
+               '-scheme', 'AppPilot', '-destination', 'generic/platform=iOS Simulator',
+               '-derivedDataPath', str(root / 'products')]
+    command.append('CODE_SIGNING_ALLOWED=NO')
+    run(command, timeout=600)
+    products = root / 'products/Build/Products'
+    configurations = sorted(products.glob('*.xctestrun'))
+    if len(configurations) != 1:
+        raise QAError('build_failed', 'Build did not produce one unambiguous XCTest configuration')
+    state = state_root()
+    value = {'xctestrun': str(configurations[0]), 'target': 'simulator', 'installed': False}
+    atomic_json(state / 'ios-helper-simulator.json', value)
+    return value
+
+
+def parser():
+    root = argparse.ArgumentParser(description='AppPilot — original platform tools; no external Python packages')
+    root.add_argument('--version', action='version', version='app-pilot 0.1.0')
+    commands = root.add_subparsers(dest='command', required=True)
+    commands.add_parser('doctor', help='Read-only host prerequisites; no device contact')
+    devices = commands.add_parser('devices', help='Discover local Android and iOS targets')
+    devices.add_argument('--platform', choices=('all', 'android', 'ios'), default='all')
+    capabilities = commands.add_parser('capabilities', help='Implemented and pending operation pairs')
+    capabilities.add_argument('--platform', choices=('all', 'android', 'ios-sim'), default='all')
+    call = commands.add_parser('call', help='Execute one operation and return JSON')
+    call.add_argument('operation', choices=sorted(FIELDS))
+    call.add_argument('--device')
+    arguments = call.add_mutually_exclusive_group()
+    arguments.add_argument('--args', help='Operation arguments as a JSON object')
+    arguments.add_argument('--args-file', type=Path, help='UTF-8 JSON file; avoids shell quoting errors')
+    app = commands.add_parser('check-app', help='Verify the developer-installed app without launching or installing it')
+    app.add_argument('--device', required=True)
+    app.add_argument('--app', required=True)
+    info = commands.add_parser('app-info', help='Read installed version/build and available installation metadata')
+    info.add_argument('--device', required=True); info.add_argument('--app', required=True)
+    for name in ('ui-tree', 'screenshot', 'tap', 'type-text'):
+        command = commands.add_parser(name, help='Convenience command; iOS coordinates are screen points, Android coordinates are pixels')
+        command.add_argument('--device', required=True); command.add_argument('--app')
+        if name == 'ui-tree': command.add_argument('--output', type=Path, help='Save the complete final JSON result to a new file')
+        if name == 'screenshot': command.add_argument('--path', required=True)
+        if name == 'type-text': command.add_argument('--text', required=True); command.add_argument('--submit', action='store_true')
+        if name == 'tap':
+            command.add_argument('--ref'); command.add_argument('--x', type=int); command.add_argument('--y', type=int)
+    for name in ('ui-query', 'wait-for-text', 'wait-for-element', 'wait-for-screen', 'assert-visible', 'assert-not-visible'):
+        command = commands.add_parser(name, help='Semantic UI check with a bounded deadline; unavailable trees never prove absence')
+        command.add_argument('--device', required=True); command.add_argument('--app')
+        command.add_argument('--text'); command.add_argument('--identifier'); command.add_argument('--ref')
+        command.add_argument('--exact', action='store_true')
+        command.add_argument('--timeout', type=float, default=30, help='Overall seconds, including native helper startup; maximum 300')
+        command.add_argument('--interval', type=float, default=1)
+        command.add_argument('--output', type=Path)
+    report = commands.add_parser('report', help='Render a Markdown report from recorded observations and context; no device contact')
+    report.add_argument('--steps', type=Path, required=True); report.add_argument('--output', type=Path, required=True)
+    report.add_argument('--feature', required=True)
+    batch = commands.add_parser('batch', help='Execute a prevalidated JSON journey; stop on failure')
+    batch.add_argument('--device')
+    batch.add_argument('--file', required=True)
+    build = commands.add_parser('build-android-helper', help='Compile our optional Android helper with installed SDK/JDK')
+    build.add_argument('--sdk', type=Path, default=sdk_path())
+    build.add_argument('--jdk', type=Path)
+    build.add_argument('--output-dir', type=Path, default=runtime_root() / 'build/android')
+    ios = commands.add_parser('build-ios-helper', help='Build our package-free XCTest helper; no device install')
+    ios.add_argument('--output-dir', type=Path)
+    return root
+
+
+def main(argv=None):
+    try:
+        options = parser().parse_args(argv)
+        if options.command == 'doctor':
+            emit({'ok': True, 'result': doctor()})
+            return 0
+        if options.command == 'devices':
+            value = discover(options.platform)
+            emit({'ok': not value['errors'] or bool(value['devices']), 'result': value})
+            return 0 if not value['errors'] or value['devices'] else 2
+        if options.command == 'capabilities':
+            emit({'ok': True, 'result': capability_report(options.platform)})
+            return 0
+        if options.command == 'build-android-helper':
+            import importlib.util
+            path = SKILL / 'native/android/build.py'
+            spec = importlib.util.spec_from_file_location('qa_android_build', path)
+            build = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(build)
+            jdk = options.jdk or (Path(os.environ['JAVA_HOME']) if os.environ.get('JAVA_HOME') else None)
+            if jdk is None and sys.platform == 'darwin':
+                from .core import run
+                jdk = Path(run(['/usr/libexec/java_home'], timeout=10).strip())
+            if jdk is None:
+                raise QAError('setup_required', 'Set JAVA_HOME or provide --jdk for the Android helper build')
+            artifact = build.build(options.sdk, jdk, options.output_dir)
+            emit({'ok': True, 'result': {'apk': str(artifact), 'installed_on_device': False}})
+            return 0
+        if options.command == 'build-ios-helper':
+            emit({'ok': True, 'result': build_ios_helper(options)})
+            return 0
+        if options.command == 'report':
+            from .reporting import generate_report
+            emit({'ok': True, 'result': generate_report(options.steps, options.output, options.feature)})
+            return 0
+        if not options.device:
+            raise QAError('device_required', 'Pass --device with the exact ID returned by devices')
+        if options.command == 'check-app':
+            installed = get_backend(options.device).execute('apps.list', {})
+            apps = installed.get('apps', installed.get('packages', []))
+            if isinstance(apps, dict):
+                identifiers = set(apps)
+            else:
+                identifiers = {item if isinstance(item, str) else item.get('id', item.get('bundleIdentifier', '')) for item in apps}
+            if options.app not in identifiers:
+                raise QAError('app_not_installed', 'Ask the developer to install the new build on the selected emulator, then retry', {'app': options.app})
+            emit({'ok': True, 'result': {'app': options.app, 'installed': True}})
+            return 0
+        if options.command == 'app-info':
+            from .metadata import app_info
+            emit({'ok': True, 'result': app_info(get_backend(options.device), options.device, options.app)})
+            return 0
+        if options.command in ('ui-tree', 'screenshot', 'tap', 'type-text'):
+            operation = {'ui-tree': 'ui.tree', 'screenshot': 'screen.screenshot', 'tap': 'ui.tap', 'type-text': 'input.text'}[options.command]
+            arguments = {key: getattr(options, key) for key in ('app', 'path', 'ref', 'x', 'y', 'text', 'submit') if getattr(options, key, None) is not None}
+            validate_request(operation, arguments)
+            value = dispatch(get_backend(options.device), options.device, operation, arguments)
+            emit_result(options, {'ok': True, 'result': value})
+            return 0
+        if options.command in ('ui-query', 'wait-for-text', 'wait-for-element', 'wait-for-screen', 'assert-visible', 'assert-not-visible'):
+            from .observation import observe, wait_for
+            from .core import process_deadline
+            selector = {key: getattr(options, key) for key in ('text', 'identifier', 'ref', 'exact')}
+            observe({'elements': []}, selector)  # Reject an empty selector before target access.
+            backend = get_backend(options.device)
+            if options.command == 'ui-query':
+                if not 0 < options.timeout <= 300:
+                    raise QAError('invalid_argument', 'timeout must be greater than zero and at most 300 seconds')
+                with process_deadline(options.timeout):
+                    value = observe(dispatch(backend, options.device, 'ui.tree', {'app': options.app} if options.app else {}), selector)
+            else:
+                mode = 'absent' if options.command == 'assert-not-visible' else 'present' if options.command == 'wait-for-element' else 'visible'
+                value = wait_for(backend, selector, options.app, mode, options.timeout, options.interval)
+            emit_result(options, {'ok': True, 'result': value})
+            return 0
+        if options.command == 'call':
+            if options.args_file:
+                if options.args_file.stat().st_size > 1024 * 1024:
+                    raise QAError('invalid_argument', 'Arguments file exceeds 1 MiB')
+                arguments = json.loads(options.args_file.read_text(encoding='utf-8'))
+            else:
+                arguments = json.loads(options.args or '{}')
+            validate_request(options.operation, arguments)
+            backend = get_backend(options.device)
+            value = dispatch(backend, options.device, options.operation, arguments)
+            emit({'ok': True, 'result': value})
+            return 0
+        if options.command == 'batch':
+            path = Path(options.file)
+            if path.stat().st_size > 1024 * 1024:
+                raise QAError('invalid_batch', 'Batch input exceeds 1 MiB')
+            steps = json.loads(path.read_text())
+            validate_batch(steps)
+            backend = get_backend(options.device)
+            backend.qa_device_id = options.device
+            value = execute_batch(backend, steps)
+            emit(value)
+            return 0 if value['ok'] else 2
+    except QAError as error:
+        emit({'ok': False, 'error': error.as_dict()})
+        return 2
+    except json.JSONDecodeError as error:
+        emit({'ok': False, 'error': {'code': 'invalid_json', 'message': 'Invalid JSON at line %s, column %s. Use call --args-file for complex text; do not guess shell escaping.' % (error.lineno, error.colno)}})
+        return 2
+    except (ValueError, OSError, TypeError) as error:
+        emit({'ok': False, 'error': {'code': 'invalid_request', 'message': str(error)}})
+        return 2
+    except (RuntimeError, subprocess.SubprocessError) as error:
+        emit({'ok': False, 'error': {'code': 'build_failed', 'message': str(error)}})
+        return 2
+    except KeyboardInterrupt:
+        emit({'ok': False, 'error': {'code': 'interrupted', 'message': 'Command interrupted; inspect target state before retrying'}})
+        return 130
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -1,0 +1,19 @@
+# iOS simulator helper
+
+Own source using public XCTest/UIKit APIs, with no Swift packages. Requires full Xcode on macOS and iOS Simulator 17+. Physical phones are outside this skill's supported scope.
+
+From the repository root:
+
+```sh
+python3 skills/app-pilot/scripts/app_pilot.py build-ios-helper
+```
+
+This generates/builds a new project in the host cache, saves its `.xctestrun` configuration and does not contact a simulator. First UI use installs/starts our QA host and test runner; obtain authorization for that helper setup. It never installs the app under test. `APP_PILOT_XCTESTRUN` can override the saved configuration with a build of this helper. Test products must remain writable and in place.
+
+Each UI command starts one bounded XCTest session. Startup can take tens of seconds and may change foreground state. App-scoped commands require an explicit bundle ID and an already running app. UI operations activate that running app when necessary and disclose `activated_requested_app`. Foreground checks observe without activating. Coordinates are screen points, not screenshot pixels.
+
+Trees are flat, limited to 1,000 nodes and include sensitive labels/values. Refs fingerprint type/identifier/label/frame. One explicit stale-ref rejection may recover through unique identifier/type; ambiguous identity and runner crashes stop. The runner has no generic keyboard-dismiss API: use observed controls or a safe neutral point. Field fill verifies nonsecure text when submit is false. Text append uses current focus.
+
+Screenshots use simctl PNG capture, or the XCTest renderer for JPEG/clip/scale/max_size. Evidence is written exclusively. Crash reports are limited to host diagnostics containing the selected simulator UUID; missing reports are inconclusive. No private Apple APIs or downloaded device engines are used.
+
+For maintainers, `build_fixture.py --output NEW_PATH.app` builds the no-network UIKit fixture without installing it. Install/launch it explicitly with platform tools only on an authorized disposable simulator. Internal native `journey` requests reduce startup overhead for helper regression tests; they are not a public CLI or an authorization bypass. Keep live-device results separate from unit fixtures and compile evidence.

@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.apppilot.helper">
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+  <application android:label="AppPilot helper" android:debuggable="true" android:allowBackup="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+    <activity android:name=".ClipboardActivity" android:exported="false" />
+  </application>
+  <instrumentation android:name=".QAInstrumentation" android:targetPackage="dev.apppilot.helper" android:label="AppPilot operations" />
+</manifest>

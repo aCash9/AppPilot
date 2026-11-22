@@ -1,0 +1,49 @@
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import Mock
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills/app-pilot/toolkit'))
+from app_pilot.observation import observe, wait_for
+from app_pilot.core import QAError
+
+
+class ObservationTests(unittest.TestCase):
+    def test_ios_identifier_and_text_matching(self):
+        tree = {'elements': [{'ref': 'r', 'identifier': 'notes.title', 'label': 'Notes', 'hittable': True}]}
+        result = observe(tree, {'identifier': 'notes.title', 'text': 'Note'})
+        self.assertTrue(result['visible'])
+        self.assertEqual(result['matches'][0]['ref'], 'r')
+
+    def test_android_attributes_are_normalized(self):
+        tree = {'elements': [{'ref': 'a', 'resource-id': 'app:id/title', 'text': 'Saved', 'visible-to-user': 'true'}]}
+        self.assertTrue(observe(tree, {'identifier': 'app:id/title', 'text': 'Saved', 'exact': True})['visible'])
+
+    def test_empty_or_truncated_tree_cannot_prove_absence(self):
+        for tree in ({'elements': []}, {'elements': [{'label': 'Other'}], 'truncated': True}):
+            self.assertFalse(observe(tree, {'text': 'Missing'})['absence_confirmed'])
+
+    def test_non_hittable_does_not_mean_invisible(self):
+        result = observe({'elements': [{'label': 'Notes', 'hittable': False}]}, {'text': 'Notes'})
+        self.assertIsNone(result['visible'])
+        self.assertFalse(result['absence_confirmed'])
+
+    def test_wait_retries_transient_empty_tree(self):
+        backend = Mock()
+        backend.execute.side_effect = [{'elements': []}, {'elements': [{'label': 'Saved', 'hittable': True}]}]
+        result = wait_for(backend, {'text': 'Saved'}, timeout=1, interval=0.001)
+        self.assertEqual(result['attempts'], 2)
+        self.assertTrue(result['visible'])
+
+    def test_setup_error_is_not_retried_or_called_absent(self):
+        backend = Mock(); backend.execute.side_effect = QAError('setup_required', 'helper missing')
+        with self.assertRaises(QAError) as error:
+            wait_for(backend, {'text': 'Notes'}, timeout=1)
+        self.assertEqual(error.exception.code, 'setup_required')
+        self.assertEqual(backend.execute.call_count, 1)
+
+    def test_wait_has_bounded_timeout(self):
+        backend = Mock(); backend.execute.return_value = {'elements': []}
+        with self.assertRaises(QAError) as error:
+            wait_for(backend, {'text': 'Notes'}, timeout=0.02, interval=0.005)
+        self.assertEqual(error.exception.code, 'wait_timeout')
+        self.assertEqual(error.exception.details['last_observation']['tree_status'], 'unavailable')
