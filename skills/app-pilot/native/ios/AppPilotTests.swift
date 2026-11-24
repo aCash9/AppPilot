@@ -18,13 +18,78 @@ final class AppPilotTests: XCTestCase {
         }
     }
     struct Failure: Error { let message: String }
+    private struct SessionEnvelope: Decodable {
+        let id: String
+        let request: Request
+    }
+    private var sessionDirectory: URL?
+    private var requestID: String?
+    private var currentPhase = "runner"
+    private var phaseSerial = 0
+    private var waitProgress: [String: Any]?
+
     func testCommand() throws {
         continueAfterFailure = false
-        var emittedFailure = false
+        let environment = ProcessInfo.processInfo.environment
+        if let path = environment["APP_PILOT_SESSION_DIR"] {
+            try serve(URL(fileURLWithPath: path, isDirectory: true))
+            return
+        }
         do {
-            guard let encoded = ProcessInfo.processInfo.environment["APP_PILOT_REQUEST"], let data = Data(base64Encoded: encoded) else { throw Failure(message: "Missing APP_PILOT_REQUEST") }
+            guard let encoded = environment["APP_PILOT_REQUEST"], let data = Data(base64Encoded: encoded) else {
+                throw Failure(message: "Missing APP_PILOT_REQUEST")
+            }
             let request = try JSONDecoder().decode(Request.self, from: data)
-            phase("runner")
+            let result = execute(request)
+            emit(result)
+            if let error = result["error"] as? String { throw Failure(message: error) }
+        } catch let error as DecodingError {
+            emit(["error": String(describing: error), "code": "driver_error"])
+            throw error
+        }
+    }
+
+    private func serve(_ directory: URL) throws {
+        sessionDirectory = directory
+        let requestFile = directory.appendingPathComponent("request.json")
+        let stopFile = directory.appendingPathComponent("stop")
+        let resultFile = directory.appendingPathComponent("result.json")
+        // A restarted test process must never consume a previous process's request.
+        let ready = directory.appendingPathComponent("ready")
+        let descriptor = open(ready.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard descriptor >= 0 else { throw Failure(message: "XCTest mailbox is unavailable or was already opened") }
+        close(descriptor)
+        var lastID: String?
+        while !FileManager.default.fileExists(atPath: stopFile.path) {
+            if !FileManager.default.fileExists(atPath: requestFile.path) {
+                Thread.sleep(forTimeInterval: 0.04)
+                continue
+            }
+            let data: Data
+            do {
+                data = try Data(contentsOf: requestFile)
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+                continue
+            }
+            let envelope = try JSONDecoder().decode(SessionEnvelope.self, from: data)
+            if envelope.id == lastID {
+                Thread.sleep(forTimeInterval: 0.04)
+                continue
+            }
+            guard !FileManager.default.fileExists(atPath: stopFile.path) else { return }
+            lastID = envelope.id
+            requestID = envelope.id
+            waitProgress = nil
+            let result = execute(envelope.request)
+            let response = try JSONSerialization.data(withJSONObject: ["id": envelope.id, "result": result])
+            try response.write(to: resultFile, options: .atomic)
+            requestID = nil
+        }
+    }
+
+    private func execute(_ request: Request) -> [String: Any] {
+        phase("runner")
+        do {
             if request.op == "journey" {
                 guard let steps = request.steps, !steps.isEmpty, steps.count <= 100 else { throw Failure(message: "Journey requires 1..100 steps") }
                 let delays = steps.map { $0.delay_ms ?? 0 }
@@ -36,26 +101,37 @@ final class AppPilotTests: XCTestCase {
                         let result = try command(step)
                         results.append(["index": index, "op": step.op, "result": result])
                     } catch {
-                        emit(["results": results, "failed_index": index, "error": String(describing: error), "code": "driver_error"])
-                        emittedFailure = true
-                        throw error
+                        return ["results": results, "failed_index": index, "error": String(describing: error), "code": "driver_error"]
                     }
                 }
-                emit(["results": results, "completed": results.count])
-            } else {
-                let result = try command(request)
-                phase("complete")
-                emit(result)
+                return ["results": results, "completed": results.count]
             }
+            let result = try command(request)
+            phase("complete")
+            return result
         } catch {
-            if !emittedFailure { emit(["error": String(describing: error), "code": "driver_error"]) }
-            throw error
+            return ["error": String(describing: error), "code": "driver_error"]
         }
     }
+
+    private func sessionProgress() {
+        guard let directory = sessionDirectory, let id = requestID else { return }
+        var payload: [String: Any] = ["id": id, "phase": currentPhase, "phase_serial": phaseSerial]
+        if let progress = waitProgress { payload["wait_progress"] = progress }
+        if let data = try? JSONSerialization.data(withJSONObject: payload) {
+            try? data.write(to: directory.appendingPathComponent("progress.json"), options: .atomic)
+        }
+    }
+
     private func phase(_ name: String) {
-        print("APP_PILOT_PHASE:" + name)
-        // XCTest stdout is piped. Flush so the host can bound a blocked API call.
-        fflush(stdout)
+        if sessionDirectory != nil {
+            currentPhase = name
+            phaseSerial += 1
+            sessionProgress()
+        } else {
+            print("APP_PILOT_PHASE:" + name)
+            fflush(stdout)
+        }
     }
     private func emit(_ object: [String: Any]) {
         if let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) {
@@ -86,8 +162,14 @@ final class AppPilotTests: XCTestCase {
                 case "absent": met = complete && nodes.isEmpty
                 default: throw Failure(message: "Invalid wait mode")
                 }
-                print("APP_PILOT_WAIT: attempts=\(attempts) matches=\(nodes.count) complete=\(complete) present=\(present) visible=\(visible)")
-                fflush(stdout)
+                if sessionDirectory != nil {
+                    waitProgress = ["attempts": attempts, "match_count": nodes.count, "inspection_complete": complete,
+                                    "in_viewport": present, "hittable": visible]
+                    sessionProgress()
+                } else {
+                    print("APP_PILOT_WAIT: attempts=\(attempts) matches=\(nodes.count) complete=\(complete) present=\(present) visible=\(visible)")
+                    fflush(stdout)
+                }
                 if met {
                     screen["attempts"] = attempts
                     return screen
@@ -176,6 +258,9 @@ final class AppPilotTests: XCTestCase {
         if request.op == "apps.foreground" { return ["app": text("app"), "foreground": app.state == .runningForeground, "state": app.state.rawValue] }
         if request.op == "apps.terminate" { app.terminate(); return ["terminated": text("app")] }
         guard app.state != .notRunning && app.state != .unknown else { throw Failure(message: "Requested app is not running; launch it explicitly first") }
+        if request.op == "ui.transition" && app.state != .runningForeground {
+            return ["verified": false, "action": "not_attempted", "reason": "app_not_active"]
+        }
         let activated = app.state != .runningForeground
         if activated { app.activate() }
         guard app.wait(for: .runningForeground, timeout: 10) else { throw Failure(message: "Could not activate explicitly requested app") }
@@ -184,6 +269,50 @@ final class AppPilotTests: XCTestCase {
             result["activated_requested_app"] = activated
             result["app"] = text("app")
             return result
+        }
+        if request.op == "ui.transition" {
+            phase("lookup")
+            func unique(_ key: String) -> XCUIElement? {
+                let identifier = text(key + "_identifier")
+                let label = text(key + "_text")
+                guard !identifier.isEmpty || !label.isEmpty else { return nil }
+                let predicate = identifier.isEmpty
+                    ? NSPredicate(format: "label == %@", label)
+                    : NSPredicate(format: "identifier == %@", identifier)
+                let matches = app.descendants(matching: .any).matching(predicate)
+                guard matches.count == 1, matches.firstMatch.isHittable else { return nil }
+                return matches.firstMatch
+            }
+            func outcome(_ verified: Bool, _ action: String, _ reason: String) -> [String: Any] {
+                return report(["verified": verified, "action": action, "reason": reason])
+            }
+            guard let target = unique("target"), target.isEnabled, unique("start") != nil else {
+                return outcome(false, "not_attempted", "starting_landmark_or_target_unavailable")
+            }
+            let destinationID = text("expected_identifier")
+            let destinationLabel = text("expected_text")
+            guard !destinationID.isEmpty || !destinationLabel.isEmpty else {
+                return outcome(false, "not_attempted", "destination_selector_missing")
+            }
+            let destination = app.descendants(matching: .any).matching(destinationID.isEmpty
+                ? NSPredicate(format: "label == %@", destinationLabel)
+                : NSPredicate(format: "identifier == %@", destinationID))
+            guard destination.count == 0 else {
+                return outcome(false, "not_attempted", "destination_already_present_or_ambiguous")
+            }
+            phase("action")
+            target.tap()
+            let deadline = ProcessInfo.processInfo.systemUptime + number("timeout_ms") / 1000
+            phase("transition_destination")
+            repeat {
+                let found = unique("expected") != nil
+                guard ProcessInfo.processInfo.systemUptime < deadline else { break }
+                if found {
+                    return outcome(true, "tapped", "destination_verified")
+                }
+                Thread.sleep(forTimeInterval: min(0.2, max(0, deadline - ProcessInfo.processInfo.systemUptime)))
+            } while ProcessInfo.processInfo.systemUptime < deadline
+            return outcome(false, "tapped", "destination_unverified")
         }
         func fingerprint(_ type: XCUIElement.ElementType, _ identifier: String, _ label: String, _ frame: CGRect) -> String {
             let value = "\(type.rawValue)|\(identifier)|\(label)|\(frame)"

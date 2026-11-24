@@ -46,7 +46,7 @@ Use the exact device ID from discovery. AppPilot never guesses a target or insta
 | Target | Host requirements | Helper setup |
 | --- | --- | --- |
 | Android emulator, API26+ | macOS or Linux, Python3.9+, Android SDK platform-tools; JDK and installed build-tools/platform for helper builds | Basic tree/tap/PNG/ASCII work through adb. Unicode fill, clipboard and advanced gestures need our helper. |
-| iOS Simulator17+ | macOS, Python3.9+, full Xcode and a compatible installed Simulator runtime | UI inspection/input uses our XCTest helper. Each command starts a test session and can take tens of seconds. |
+| iOS Simulator17+ | macOS, Python3.9+, full Xcode and a compatible installed Simulator runtime | UI inspection/input uses our XCTest helper. A cold test session can take tens of seconds. Device commands can share a session through the run directory. |
 
 No third-party Python packages or runtime downloads. Missing SDKs, permissions and dependencies are reported; they are never installed automatically. Build helpers with installed tools:
 
@@ -69,6 +69,8 @@ python3 skills/app-pilot/scripts/app_pilot.py report --steps "$RUN"/steps.json -
 ```
 
 Start with `ui-query` for a known identifier or label, or `ui-screen` to inspect the current viewport. Scroll and inspect again as needed. Use `ui-tree` for hierarchy diagnostics and screenshots for visual checks or gaps in accessibility data. Rebuild the iOS helper to use the new viewport command.
+
+On iOS, `ui-screen` and `ui-query` save a simulator screenshot under the active run's `evidence/` directory if their bounded semantic read times out. The result keeps app identity, element visibility and absence unknown; inspect the screenshot as separate visual evidence. `--semantic-budget` sets the warm-session read limit; cold sessions may use up to two thirds of `--timeout` for XCTest startup and inspection. `--timeout` bounds the complete read plus screenshot capture.
 
 Waits and assertions forward selectors to viewport inspection too. `wait-for-element` establishes accessible presence inside the viewport, not unobscured pixel visibility. `assert-not-visible` can confirm only that no matching accessible element was found in a completed viewport inspection with a nonempty source hierarchy; it never proves global app absence. Missing data, truncation and uncertain visibility remain unverified.
 
@@ -100,3 +102,19 @@ If sandboxed iOS discovery returns a CoreSimulator connection error, request hos
 An iOS directional swipe with an implicit origin fits the requested stroke inside the app frame when possible. iOS semantic waits poll selector-scoped viewport observations inside one XCTest launch. Timeout output includes the last available poll summary and phase. Rebuild the iOS helper after updating. Successful iOS fills report milliseconds for field resolution, focus, clearing, typing and verification.
 
 Every QA run delivers a linked `report.md` in its Documents run folder. Captured PNG and JPEG evidence appears inline in the report alongside links to the recorded observations.
+
+### Reuse an iOS session and learn navigation
+
+Pass the directory from `start-run` as `--run-dir "$RUN"` on device commands, or set `APP_PILOT_RUN_DIR` for the current shell. The first native command starts the runner and subsequent calls share it. Close it with `end-run --device ID --run-dir "$RUN"` when the QA run ends. Rebuild the platform helpers before using these features.
+
+Use `learn-transition` for a single navigation tap whose starting state and destination you can verify. Each landmark accepts an exact stable identifier or a static text label.
+
+```sh
+python3 skills/app-pilot/scripts/app_pilot.py learn-transition --device ID --app APP_ID --run-dir "$RUN" --name open-search --start-identifier home --target-identifier search-button --expected-identifier search-field
+python3 skills/app-pilot/scripts/app_pilot.py list-transitions --device ID --app APP_ID
+python3 skills/app-pilot/scripts/app_pilot.py recall-transition --device ID --app APP_ID --run-dir "$RUN" --name open-search
+```
+
+AppPilot saves a transition locally after it observes the expected destination. A recall checks the starting landmark and target live, then verifies the destination again. Store stable selectors and static labels only. Treat an unverified result after a tap as a checkpoint for fresh inspection before taking another action.
+
+Transition `elapsed_ms` includes installed-build metadata lookup, navigation verification, and any memory write. Measure CLI invocation through JSON output to include process startup.

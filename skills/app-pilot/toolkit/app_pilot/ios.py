@@ -48,6 +48,21 @@ class Backend:
     def sim(self, command, *args):
         return run(['xcrun', 'simctl', command, self.device, *map(str, args)])
 
+    def session_ready(self):
+        run_dir = getattr(self, 'session_dir', None)
+        source = os.environ.get('APP_PILOT_XCTESTRUN') or getattr(self, 'xctestrun', None)
+        if run_dir is None or not source:
+            return False
+        from .ios_session import IOSSession
+        return IOSSession(run_dir, self.device).ready(Path(source).expanduser().resolve())
+
+    def close_session(self):
+        run_dir = getattr(self, 'session_dir', None)
+        if run_dir is None:
+            return {'closed': False}
+        from .ios_session import IOSSession
+        return IOSSession(run_dir, self.device).close()
+
     def wait_screen(self, selector, app, mode, timeout, interval):
         from .observation import observe, condition_met
         args = {key: value for key, value in dict(selector, app=app).items() if value is not None}
@@ -110,43 +125,81 @@ class Backend:
         if then_screen:
             request = {'op': 'journey', 'args': {}, 'steps': [
                 request, {'op': 'ui.screen', 'args': {'app': args['app']}}]}
-        payload = base64.b64encode(json.dumps(request, ensure_ascii=False).encode()).decode()
-        count = 0
-        def patch(node):
-            nonlocal count
-            if isinstance(node, dict):
-                if 'TestBundlePath' in node:
-                    node.setdefault('EnvironmentVariables', {})['APP_PILOT_REQUEST'] = payload
-                    count += 1
-                for child in node.values():
-                    patch(child)
-            elif isinstance(node, list):
-                for child in node:
-                    patch(child)
-        patch(config)
-        if not count:
-            raise QAError('setup_required', 'Configured xctestrun contains no test target.')
-        # Keep __TESTROOT__ relative references anchored at the original products.
-        with tempfile.NamedTemporaryFile(suffix='.xctestrun', dir=source.parent, delete=False) as handle:
-            target = Path(handle.name)
-            plistlib.dump(config, handle)
+        def launch(mailbox=None):
+            if mailbox is None:
+                env_key = 'APP_PILOT_REQUEST'
+                payload = base64.b64encode(json.dumps(request, ensure_ascii=False).encode()).decode()
+            else:
+                env_key = 'APP_PILOT_SESSION_DIR'
+                payload = mailbox
+
+            def patch(node):
+                count = 0
+                if isinstance(node, dict):
+                    if 'TestBundlePath' in node:
+                        env = node.setdefault('EnvironmentVariables', {})
+                        env.pop('APP_PILOT_REQUEST', None)
+                        env.pop('APP_PILOT_SESSION_DIR', None)
+                        env[env_key] = payload
+                        count += 1
+                    count += sum(patch(child) for child in node.values())
+                elif isinstance(node, list):
+                    count += sum(patch(child) for child in node)
+                return count
+
+            if not patch(config):
+                raise QAError('setup_required', 'Configured xctestrun contains no test target.')
+            # Keep __TESTROOT__ relative references anchored at the original products.
+            with tempfile.NamedTemporaryFile(suffix='.xctestrun', dir=source.parent, delete=False) as handle:
+                target = Path(handle.name)
+                try:
+                    plistlib.dump(config, handle)
+                except BaseException:
+                    target.unlink(missing_ok=True)
+                    raise
+            argv = ['xcodebuild', 'test-without-building', '-xctestrun', str(target), '-destination',
+                    'platform=iOS Simulator,id=' + self.device, '-destination-timeout', '30',
+                    '-only-testing:AppPilotTests/AppPilotTests/testCommand', '-parallel-testing-enabled', 'NO']
+            if mailbox is not None:
+                argv += ['-test-timeouts-enabled', 'NO']
+            return argv, target
+
         command_error = None
         started = time.monotonic()
         inspection = op in ('ui.screen', 'ui.tree', 'ui.wait')
         runner_timeout = args['timeout'] if op == 'ui.wait' else 180
-        budgets = {'startup': 60, 'runner': 20, 'app_activation': 20, 'lookup': 20, 'snapshot': 30, 'traversal': 20, 'complete': 30} if inspection or then_screen else None
+        budgets = {'startup': 60, 'runner': 20, 'app_activation': 20, 'lookup': 20, 'snapshot': 30, 'traversal': 20, 'complete': 30} if inspection or then_screen or op == 'ui.transition' else None
+        if op == 'ui.transition':
+            budgets['action'] = 20
+            budgets['transition_destination'] = args['timeout_ms'] / 1000
         if then_screen:
             budgets['app_activation'] = 180  # Older helpers keep this phase active during the action.
-        try:
-            print('app-pilot: XCTest is running (bounded by the command deadline). Wait/poll the host process for final JSON; no immediate stdout is not an empty tree.', file=sys.stderr, flush=True)
-            output = run(['xcodebuild', 'test-without-building', '-xctestrun', str(target), '-destination', 'platform=iOS Simulator,' + 'id=' + self.device, '-destination-timeout', '30', '-only-testing:AppPilotTests/AppPilotTests/testCommand', '-parallel-testing-enabled', 'NO'], timeout=runner_timeout, **({'phase_timeouts': budgets} if budgets else {}))
-        except QAError as error:
-            command_error = error
-            output = (error.details or {}).get('stdout', '')
-        finally:
-            target.unlink(missing_ok=True)
+        print('app-pilot: XCTest is running (bounded by the command deadline). Wait/poll the host process for final JSON; no immediate stdout is not an empty tree.', file=sys.stderr, flush=True)
+        run_dir = getattr(self, 'session_dir', None)
+        result = None
+        if run_dir is not None:
+            from .ios_session import IOSSession
+            try:
+                result = IOSSession(run_dir, self.device).execute(source, launch, request, runner_timeout, budgets)
+                output = ''
+            except QAError as error:
+                if error.code not in ('command_failed', 'timeout'):
+                    raise
+                command_error, output = error, ''
+        else:
+            argv, target = launch()
+            try:
+                output = run(argv, timeout=runner_timeout, **({'phase_timeouts': budgets} if budgets else {}))
+            except QAError as error:
+                command_error = error
+                output = (error.details or {}).get('stdout', '')
+            finally:
+                target.unlink(missing_ok=True)
+        if (op == 'ui.transition' and command_error is not None and command_error.code == 'timeout'
+                and (command_error.details or {}).get('phase') == 'transition_destination'):
+            return {'verified': False, 'action': 'tapped', 'reason': 'destination_timeout'}
         matches = re.findall(r'APP_PILOT_RESULT:([A-Za-z0-9+/=]+)', output)
-        if not matches:
+        if result is None and not matches:
             details = {'operation': op, 'device': self.device, 'action_outcome': 'unknown; do not replay mutations',
                        'next_step': 'Check the reported phase; use screen.size to isolate runner startup and a screenshot if accessibility is blocked',
                        'native_progress': ((command_error.details or {}).get('native_progress', []) if command_error else [])
@@ -165,10 +218,11 @@ class Backend:
                             raise QAError('wait_timeout', 'Wait deadline reached before the condition was verified', details)
                 raise QAError('inspection_timeout', 'XCTest inspection exceeded its phase or overall deadline; no UI condition was verified', details)
             raise QAError('xctest_no_result', 'XCTest exited without a helper result; the action may have run.', details)
-        try:
-            result = json.loads(base64.b64decode(matches[-1], validate=True))
-        except (ValueError, binascii.Error) as error:
-            raise QAError('driver_error', 'Native helper returned a malformed result.') from error
+        if result is None:
+            try:
+                result = json.loads(base64.b64decode(matches[-1], validate=True))
+            except (ValueError, binascii.Error) as error:
+                raise QAError('driver_error', 'Native helper returned a malformed result.') from error
         if not isinstance(result, dict):
             raise QAError('driver_error', 'Native helper result must be an object.')
         if op == 'ui.wait' and 'Unknown native operation' in str(result.get('error', '')):

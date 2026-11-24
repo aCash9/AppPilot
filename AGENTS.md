@@ -18,3 +18,5 @@
 
 - Route normal waits through selector-scoped ui.screen. Presence within viewport geometry is not confirmed occlusion visibility; zero-match queries require a completed nonempty source hierarchy to establish viewport accessibility nonvisibility.
 - Bound read-only native phases from the host; snapshot APIs may block before traversal. Use immutable snapshots for tree collection, retain explicit truncation/phase errors, and never replay mutations after a timeout.
+
+- Store reusable transitions only after a verified destination. Scope them by platform and app, record the observed build, and resolve every landmark live on recall. Use stable identifiers or static labels. Keep capture evidence in the run directory and never replay an action with an unknown outcome.

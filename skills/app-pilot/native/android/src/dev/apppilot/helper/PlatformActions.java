@@ -41,6 +41,7 @@ final class PlatformActions {
         point(ui, down, MotionEvent.ACTION_UP, x, y);
     }
     static String execute(UiAutomation ui, Context context, String operation, JSONObject args) throws Exception {
+        if (operation.equals("ui.transition")) return Transition.execute(ui, args).toString();
         if (operation.equals("ui.double_tap")) {
             float x = (float) args.getDouble("x"), y = (float) args.getDouble("y");
             tap(ui, x, y); SystemClock.sleep(80); tap(ui, x, y);

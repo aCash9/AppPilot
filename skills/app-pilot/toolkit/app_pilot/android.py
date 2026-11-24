@@ -94,6 +94,24 @@ class Backend:
         return {'scope': 'viewport', 'snapshot': tree['snapshot'], 'elements': elements[:256],
                 'truncated': len(elements) > 256, 'inspected_count': len(tree['elements']), 'inspection_complete': bool(tree['elements']) and len(elements) <= 256, 'units': 'pixels'}
 
+    def transition(self, app, start, target, expected, timeout_ms):
+        request = dict(app=app, start=start, target=target, expected=expected, timeout_ms=timeout_ms)
+        try:
+            response = self._native('ui.transition', json.dumps(request))
+        except QAError as error:
+            action = 'not_attempted' if error.code == 'unsupported' else 'unknown'
+            return dict(verified=False, action=action, reason=error.code, message=error.message)
+        try:
+            result = json.loads(response['data'])
+        except (TypeError, ValueError):
+            result = None
+        if (not isinstance(result, dict) or type(result.get('verified')) is not bool or
+                result.get('action') not in ('not_attempted', 'tapped', 'unknown') or
+                not isinstance(result.get('reason'), str) or
+                (result['verified'] and (result['action'] != 'tapped' or result['reason'] != 'expected_visible'))):
+            return dict(verified=False, action='unknown', reason='invalid_helper_response')
+        return result
+
     def _point(self, args):
         if 'ref' in args:
             tree = self._tree()
@@ -475,6 +493,8 @@ class Backend:
         if operation.startswith('ui.'):
             parameters = json.loads(text)
             duration = int(parameters.get('duration_ms', 500)) + int(parameters.get('hold_ms', 0))
+            if operation == 'ui.transition':
+                duration = parameters['timeout_ms'] + 5000
             if operation == 'ui.gesture':
                 duration = sum(float(action.get('duration_ms', float(action.get('duration', 0)) * 1000)) for action in parameters.get('actions', []))
             timeout = max(30, duration / 1000 + 15)
