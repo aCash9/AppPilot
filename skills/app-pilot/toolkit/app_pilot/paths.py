@@ -29,7 +29,7 @@ def start_run(app_name):
     run.mkdir(mode=0o700, parents=True)
     evidence = run / 'evidence'
     evidence.mkdir(mode=0o700)
-    return dict(directory=str(run), steps=str(run / 'steps.json'), report=str(run / 'report.md'), evidence=str(evidence))
+    return dict(directory=str(run), steps=str(run / 'steps.json'), report=str(run / 'report.md'), metrics=str(run / 'developer-metrics.md'), evidence=str(evidence))
 
 
 def state_root():

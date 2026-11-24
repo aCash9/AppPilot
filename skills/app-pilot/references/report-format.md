@@ -49,3 +49,7 @@ The steps document can include these optional top-level fields:
 ```
 
 The generator renders supplied context without completion placeholders. Empty findings mean none recorded, not proof of no bugs. `cleanup_authorized` defaults false, must be a JSON boolean and never executes deletion. Document visibility now, local relaunch persistence, cloud persistence and cross-device sync as separate coverage rows.
+
+## Developer metrics
+
+Use the same run directory on every device command and pass `--step N` for work associated with observation N in the coverage table (first observation is 1). Leave setup or teardown unassigned. After the last command, run `developer-metrics --run-dir RUN`. To render a later snapshot, use `--output NEW_PATH`. Timings are local to the run. They record operation names, step numbers, completion states and durations, without selectors, entered text, device IDs or screenshots. Missing historical timings remain unmeasured. A force-killed process may leave no completed measurement.

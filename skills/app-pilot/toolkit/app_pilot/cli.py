@@ -115,15 +115,18 @@ def capability_report(platform):
 
 
 
-def execute_batch(backend, steps):
+def execute_batch(backend, steps, timings=None):
     validate_batch(steps)
     results = []
     for index, step in enumerate(steps):
+        started = time.monotonic_ns()
         delay = step.get('delay_ms', 0)
         if delay:
             time.sleep(delay / 1000)
         if 'operation' not in step:
             results.append({'index': index, 'ok': True, 'delay_ms': delay})
+            if timings is not None:
+                timings.append(('delay', 'completed', time.monotonic_ns() - started))
             continue
         try:
             value = dispatch(backend, getattr(backend, 'qa_device_id', None), step['operation'], step.get('args', {}))
@@ -131,6 +134,10 @@ def execute_batch(backend, steps):
         except QAError as error:
             results.append({'index': index, 'ok': False, 'error': error.as_dict()})
             return {'ok': False, 'steps': results, 'note': 'Earlier steps were not rolled back'}
+        finally:
+            if timings is not None:
+                outcome = 'completed' if results and results[-1]['index'] == index and results[-1]['ok'] else 'incomplete'
+                timings.append((step['operation'], outcome, time.monotonic_ns() - started))
     return {'ok': True, 'steps': results}
 
 
@@ -259,6 +266,9 @@ def parser():
             command.add_argument('--semantic-budget', type=float, default=5, help='Warm iOS read budget; cold sessions may use up to two thirds of --timeout')
         command.add_argument('--interval', type=float, default=1)
         command.add_argument('--output', type=Path)
+    metrics = commands.add_parser('developer-metrics', help='Render the local command timeline for a run')
+    metrics.add_argument('--run-dir', type=Path, required=True)
+    metrics.add_argument('--output', type=Path)
     report = commands.add_parser('report', help='Render a Markdown report from recorded observations and context; no device contact')
     report.add_argument('--steps', type=Path, required=True); report.add_argument('--output', type=Path, required=True)
     report.add_argument('--feature', required=True)
@@ -288,11 +298,107 @@ def parser():
                                        type=lambda value, key=key: (key, value))
     for command in commands.choices.values():
         if any(action.dest == 'device' for action in command._actions):
+            command.add_argument('--step', type=int, help='One-based observation number in steps.json')
             command.add_argument('--run-dir', type=Path, help='Reuse the session for this start-run directory')
     return root
 
 
+def device_command(options, run_dir, timings):
+    def selected_backend():
+        if run_dir:
+            return get_backend(options.device, run_dir)
+        return get_backend(options.device)
+    if options.command == 'end-run':
+        if not run_dir:
+            raise QAError('invalid_argument', 'Pass the run directory to end-run')
+        if options.device.startswith('ios-sim:'):
+            value = selected_backend().close_session()
+        else:
+            value = {'closed': False}
+        emit({'ok': True, 'result': value})
+        return 0
+    if options.command in ('learn-transition', 'recall-transition', 'list-transitions'):
+        from .transitions import list_transitions, run_transition
+        if options.command == 'list-transitions':
+            selected_backend()  # Validate the selected platform and device ID.
+            emit({'ok': True, 'result': list_transitions(options.device, options.app)})
+            return 0
+        value = run_transition(selected_backend(), options.device, options)
+        emit({'ok': value['verified'], 'result': value})
+        return 0 if value['verified'] else 2
+    if options.command == 'check-app':
+        installed = selected_backend().execute('apps.list', {})
+        apps = installed.get('apps', installed.get('packages', []))
+        if isinstance(apps, dict):
+            identifiers = set(apps)
+        else:
+            identifiers = {item if isinstance(item, str) else item.get('id', item.get('bundleIdentifier', '')) for item in apps}
+        if options.app not in identifiers:
+            raise QAError('app_not_installed', 'Ask the developer to install the new build on the selected emulator, then retry', {'app': options.app})
+        emit({'ok': True, 'result': {'app': options.app, 'installed': True}})
+        return 0
+    if options.command == 'app-info':
+        from .metadata import app_info
+        emit({'ok': True, 'result': app_info(selected_backend(), options.device, options.app)})
+        return 0
+    if options.command in ('ui-screen', 'ui-tree', 'screenshot', 'tap', 'type-text'):
+        operation = {'ui-screen': 'ui.screen', 'ui-tree': 'ui.tree', 'screenshot': 'screen.screenshot', 'tap': 'ui.tap', 'type-text': 'input.text'}[options.command]
+        arguments = {key: getattr(options, key) for key in ('app', 'path', 'ref', 'x', 'y', 'text', 'submit') if getattr(options, key, None) is not None}
+        validate_request(operation, arguments)
+        value = dispatch(selected_backend(), options.device, operation, arguments)
+        emit_result(options, {'ok': True, 'result': value})
+        return 0
+    if options.command in ('ui-query', 'wait-for-text', 'wait-for-element', 'wait-for-screen', 'assert-visible', 'assert-not-visible'):
+        from .observation import observe, wait_for
+        selector = {key: getattr(options, key) for key in ('text', 'identifier', 'ref', 'exact')}
+        observe({'elements': []}, selector)  # Reject an empty selector before target access.
+        backend = selected_backend()
+        if options.command == 'ui-query':
+            arguments = {key: value for key, value in dict(selector, app=options.app).items() if value}
+            value = read_viewport(options, backend, arguments, selector)
+        else:
+            mode = 'absent' if options.command == 'assert-not-visible' else 'present' if options.command == 'wait-for-element' else 'visible'
+            value = wait_for(backend, selector, options.app, mode, options.timeout, options.interval)
+        emit_result(options, {'ok': True, 'result': value})
+        return 0
+    if options.command == 'call':
+        if options.args_file:
+            if options.args_file.stat().st_size > 1024 * 1024:
+                raise QAError('invalid_argument', 'Arguments file exceeds 1 MiB')
+            arguments = json.loads(options.args_file.read_text(encoding='utf-8'))
+        else:
+            arguments = json.loads(options.args or '{}')
+        validate_request(options.operation, arguments)
+        backend = selected_backend()
+        if options.output and options.output.exists():
+            raise QAError('artifact_exists', 'Choose a new output file before running the action')
+        if options.then_screen:
+            if not options.device.startswith('ios-sim:'):
+                raise QAError('unsupported', '--then-screen requires an iOS simulator')
+            value = backend.native(options.operation, arguments, then_screen=True)
+        else:
+            value = dispatch(backend, options.device, options.operation, arguments)
+        emit_result(options, {'ok': True, 'result': value})
+        return 0
+    if options.command == 'batch':
+        path = Path(options.file)
+        if path.stat().st_size > 1024 * 1024:
+            raise QAError('invalid_batch', 'Batch input exceeds 1 MiB')
+        steps = json.loads(path.read_text())
+        validate_batch(steps)
+        backend = selected_backend()
+        backend.qa_device_id = options.device
+        value = execute_batch(backend, steps, timings)
+        emit(value)
+        return 0 if value['ok'] else 2
+
+
 def main(argv=None):
+    started = time.monotonic_ns()
+    instant = time.time_ns()
+    metrics_dir = None
+    timings = []
+    outcome = "incomplete"
     try:
         options = parser().parse_args(argv)
         if options.command == 'start-run':
@@ -326,6 +432,10 @@ def main(argv=None):
         if options.command == 'build-ios-helper':
             emit({'ok': True, 'result': build_ios_helper(options)})
             return 0
+        if options.command == 'developer-metrics':
+            from .metrics import render
+            emit({'ok': True, 'result': render(options.run_dir, options.output)})
+            return 0
         if options.command == 'report':
             from .reporting import generate_report
             emit({'ok': True, 'result': generate_report(options.steps, options.output, options.feature)})
@@ -337,93 +447,15 @@ def main(argv=None):
             run_dir = Path(run_dir).expanduser().resolve()
             if not (run_dir / 'evidence').is_dir():
                 raise QAError('invalid_argument', 'Use the directory returned by start-run')
-        def selected_backend():
-            if run_dir:
-                return get_backend(options.device, run_dir)
-            return get_backend(options.device)
-        if options.command == 'end-run':
-            if not run_dir:
-                raise QAError('invalid_argument', 'Pass the run directory to end-run')
-            if options.device.startswith('ios-sim:'):
-                value = selected_backend().close_session()
-            else:
-                value = {'closed': False}
-            emit({'ok': True, 'result': value})
-            return 0
-        if options.command in ('learn-transition', 'recall-transition', 'list-transitions'):
-            from .transitions import list_transitions, run_transition
-            if options.command == 'list-transitions':
-                selected_backend()  # Validate the selected platform and device ID.
-                emit({'ok': True, 'result': list_transitions(options.device, options.app)})
-                return 0
-            value = run_transition(selected_backend(), options.device, options)
-            emit({'ok': value['verified'], 'result': value})
-            return 0 if value['verified'] else 2
-        if options.command == 'check-app':
-            installed = selected_backend().execute('apps.list', {})
-            apps = installed.get('apps', installed.get('packages', []))
-            if isinstance(apps, dict):
-                identifiers = set(apps)
-            else:
-                identifiers = {item if isinstance(item, str) else item.get('id', item.get('bundleIdentifier', '')) for item in apps}
-            if options.app not in identifiers:
-                raise QAError('app_not_installed', 'Ask the developer to install the new build on the selected emulator, then retry', {'app': options.app})
-            emit({'ok': True, 'result': {'app': options.app, 'installed': True}})
-            return 0
-        if options.command == 'app-info':
-            from .metadata import app_info
-            emit({'ok': True, 'result': app_info(selected_backend(), options.device, options.app)})
-            return 0
-        if options.command in ('ui-screen', 'ui-tree', 'screenshot', 'tap', 'type-text'):
-            operation = {'ui-screen': 'ui.screen', 'ui-tree': 'ui.tree', 'screenshot': 'screen.screenshot', 'tap': 'ui.tap', 'type-text': 'input.text'}[options.command]
-            arguments = {key: getattr(options, key) for key in ('app', 'path', 'ref', 'x', 'y', 'text', 'submit') if getattr(options, key, None) is not None}
-            validate_request(operation, arguments)
-            value = dispatch(selected_backend(), options.device, operation, arguments)
-            emit_result(options, {'ok': True, 'result': value})
-            return 0
-        if options.command in ('ui-query', 'wait-for-text', 'wait-for-element', 'wait-for-screen', 'assert-visible', 'assert-not-visible'):
-            from .observation import observe, wait_for
-            selector = {key: getattr(options, key) for key in ('text', 'identifier', 'ref', 'exact')}
-            observe({'elements': []}, selector)  # Reject an empty selector before target access.
-            backend = selected_backend()
-            if options.command == 'ui-query':
-                arguments = {key: value for key, value in dict(selector, app=options.app).items() if value}
-                value = read_viewport(options, backend, arguments, selector)
-            else:
-                mode = 'absent' if options.command == 'assert-not-visible' else 'present' if options.command == 'wait-for-element' else 'visible'
-                value = wait_for(backend, selector, options.app, mode, options.timeout, options.interval)
-            emit_result(options, {'ok': True, 'result': value})
-            return 0
-        if options.command == 'call':
-            if options.args_file:
-                if options.args_file.stat().st_size > 1024 * 1024:
-                    raise QAError('invalid_argument', 'Arguments file exceeds 1 MiB')
-                arguments = json.loads(options.args_file.read_text(encoding='utf-8'))
-            else:
-                arguments = json.loads(options.args or '{}')
-            validate_request(options.operation, arguments)
-            backend = selected_backend()
-            if options.output and options.output.exists():
-                raise QAError('artifact_exists', 'Choose a new output file before running the action')
-            if options.then_screen:
-                if not options.device.startswith('ios-sim:'):
-                    raise QAError('unsupported', '--then-screen requires an iOS simulator')
-                value = backend.native(options.operation, arguments, then_screen=True)
-            else:
-                value = dispatch(backend, options.device, options.operation, arguments)
-            emit_result(options, {'ok': True, 'result': value})
-            return 0
-        if options.command == 'batch':
-            path = Path(options.file)
-            if path.stat().st_size > 1024 * 1024:
-                raise QAError('invalid_batch', 'Batch input exceeds 1 MiB')
-            steps = json.loads(path.read_text())
-            validate_batch(steps)
-            backend = selected_backend()
-            backend.qa_device_id = options.device
-            value = execute_batch(backend, steps)
-            emit(value)
-            return 0 if value['ok'] else 2
+            metrics_dir = run_dir
+        if options.step is not None and options.step < 1:
+            raise QAError('invalid_argument', 'Use a positive observation number')
+        code = device_command(options, run_dir, timings)
+        if code == 0:
+            outcome = 'completed'
+        elif options.command in ('learn-transition', 'recall-transition'):
+            outcome = 'unverified'
+        return code
     except QAError as error:
         emit({'ok': False, 'error': error.as_dict()})
         return 2
@@ -439,6 +471,14 @@ def main(argv=None):
     except KeyboardInterrupt:
         emit({'ok': False, 'error': {'code': 'interrupted', 'message': 'Command interrupted; inspect target state before retrying'}})
         return 130
+
+    finally:
+        if metrics_dir is not None:
+            from .metrics import record
+            try:
+                record(metrics_dir, options, instant, time.monotonic_ns() - started, outcome, timings)
+            except OSError as error:
+                print('AppPilot could not save command timing: ' + str(error), file=sys.stderr)
 
 
 if __name__ == '__main__':
