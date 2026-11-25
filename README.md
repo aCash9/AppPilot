@@ -87,7 +87,7 @@ python3 skills/app-pilot/scripts/app_pilot.py recall-transition \
 
 ## CI and release
 
-The **Checks** workflow runs the unit suite and release package validation on Linux and macOS with Python 3.9 and 3.13. It runs on pushes, pull requests, and manual dispatch. Dependabot checks GitHub Actions dependencies monthly. [Workflow](.github/workflows/checks.yml) · [Dependabot config](.github/dependabot.yml)
+The **Checks** workflow runs the unit suite and release package validation on Linux and macOS with Python 3.9 and 3.13. The Linux Python 3.9 job uses Ubuntu 24.04. It runs on pushes, pull requests, and manual dispatch. Dependabot checks GitHub Actions dependencies monthly. [Workflow](.github/workflows/checks.yml) · [Dependabot config](.github/dependabot.yml)
 
 The self-contained skill lives in [`skills/app-pilot/`](skills/app-pilot/). Build helpers and store runtime state outside the skill. Before private distribution, run the checks below, verify hosted CI, and test installation from the reviewed Git ref. [Verification history](verification.json)
 
