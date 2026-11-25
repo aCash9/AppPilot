@@ -2,6 +2,8 @@
 
 AppPilot gives your coding agent tools to test a developer-installed app on a local Android emulator or iOS simulator. The agent follows your feature flow, verifies the outcome on the device, and delivers a report with screenshots.
 
+[Quick start](#quick-start) · [Architecture](#architecture) · [Navigation memory](#navigation-memory) · [CI and release](#ci-and-release)
+
 ## Architecture
 
 ```mermaid
@@ -19,7 +21,7 @@ flowchart LR
 
 The agent selects the requested target, verifies the installed build, opens a run, and follows the authorized journey. For each check it records the expected and observed result. The report renders those observations. Visibility on the current screen, persistence after relaunch, and cloud sync are separate checks.
 
-## Install and run
+## Quick start
 
 **Private distribution only.** The owner must verify repository visibility and approve publication. For local development, run the installer from a separate project. After the reviewed skill is available in the private Git repository, install it using authenticated Git access.
 
@@ -37,7 +39,7 @@ Node/npm is used by the installer. At runtime, the agent needs local shell acces
 
 Boot the target and install your app build, then give the agent the app ID and acceptance criteria.
 
-> Use AppPilot on my booted Spendly simulator. Open Add payment, record ₹123.45 with description `QA-run-001-Coffee`, and verify it appears exactly once in All data. Include the build and screenshots. Leave the synthetic record in place.
+> Use AppPilot to test search in `com.example.catalog` on the booted emulator. Open Search, enter “desk lamp,” and verify that the results screen displays the query and at least one matching product. Include the app build, the result, and a screenshot.
 
 The agent uses `devices`, `app-info`, and `start-run` to establish the run. Use the exact device ID and one agent per target. AppPilot reports missing setup and keeps installation of the app under test in the developer’s hands. [Skill workflow](skills/app-pilot/SKILL.md) · [Helper setup and command reference](skills/app-pilot/references/tools.md)
 
@@ -56,7 +58,7 @@ On iOS, pass `--run-dir "$RUN"` to reuse the XCTest session across commands. Use
 
 Run artifacts live under `~/Documents/app-pilot/<app-name>/runs/<run-id>/`. The agent records `steps.json`, captures screenshots in `evidence/`, and renders `report.md`. Commands using `--run-dir` record timings. Use `--step N` to associate a command with an observation and `developer-metrics --run-dir "$RUN"` to render the timing report. Keep evidence private and redact it before sharing. [Report schema](skills/app-pilot/references/report-format.md) · [Edge cases](skills/app-pilot/references/edge-cases.md)
 
-## App memory
+## Navigation memory
 
 **Available today through explicit commands.** AppPilot saves a single verified navigation tap as a recipe scoped to its platform and app. A recipe contains the starting landmark, tap target, expected destination, and last verified build. Use stable identifiers or exact static labels.
 
@@ -69,7 +71,7 @@ flowchart LR
     Verify -->|"Unexpected state"| Inspect["Return outcome for fresh inspection"]
 ```
 
-For Spendly, learn **Budgets → Add payment form**. On recall, AppPilot checks that Budgets is showing, resolves Add payment, taps once, and confirms the form. The agent still enters the current run’s data, decides when to submit, and verifies the new row live.
+For a catalog app, learn **Home → Search**. On recall, AppPilot checks the Home landmark, resolves the Search button, taps once, and verifies that the search field appears. The agent supplies the current test query and checks the results live.
 
 ```sh
 python3 skills/app-pilot/scripts/app_pilot.py learn-transition \
@@ -81,9 +83,11 @@ python3 skills/app-pilot/scripts/app_pilot.py recall-transition \
   --device ID --app APP_ID --run-dir "$RUN" --name open-search
 ```
 
-**Proposed automatic learning.** During a normal QA run, the agent marks an eligible navigation tap as reusable. AppPilot would save selectors from the verified before-and-after observations, with no second tap. Future runs would check saved recipes before rediscovering the route. The QA report would show what was learned, recalled, or stopped at an unexpected screen. Payment submissions and entered values stay specific to the current test.
+**Proposed automatic learning.** During a normal QA run, the agent marks an eligible navigation tap as reusable. AppPilot would save selectors from the verified before-and-after observations, with no second tap. Future runs would check saved recipes before rediscovering the route. The QA report would show what was learned, recalled, or stopped at an unexpected screen. Search queries and other test inputs stay specific to the current run.
 
-## Maintain and release
+## CI and release
+
+The **Checks** workflow runs the unit suite and release package validation on Linux and macOS with Python 3.9 and 3.13. It runs on pushes, pull requests, and manual dispatch. Dependabot checks GitHub Actions dependencies monthly. [Workflow](.github/workflows/checks.yml) · [Dependabot config](.github/dependabot.yml)
 
 The self-contained skill lives in [`skills/app-pilot/`](skills/app-pilot/). Build helpers and store runtime state outside the skill. Before private distribution, run the checks below, verify hosted CI, and test installation from the reviewed Git ref. [Verification history](verification.json)
 
