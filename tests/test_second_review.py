@@ -36,6 +36,21 @@ class ReviewTests(unittest.TestCase):
                 self.assertEqual(run.call_count, 1)
                 self.assertIn('unknown', error.exception.details['action_outcome'])
 
+    def test_combined_tap_never_retries_failed_observation_after_tap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'test.xctestrun'
+            source.write_bytes(plistlib.dumps({'Tests': {'TestBundlePath': 'Tests.xctest'}}))
+            backend = Backend('SIM', root)
+            payload = {'error': 'Stale or ambiguous ref', 'failed_index': 1,
+                       'results': [{'index': 0, 'op': 'ui.tap', 'result': {'performed': 'ui.tap'}}]}
+            marker = 'APP_PILOT_RESULT:' + base64.b64encode(json.dumps(payload).encode()).decode()
+            with patch.dict('os.environ', {'APP_PILOT_XCTESTRUN': str(source)}), patch(
+                    'app_pilot.ios.run', return_value=marker) as run:
+                with self.assertRaises(QAError):
+                    backend.native('ui.tap', {'app': 'org.qa', 'ref': 'old'}, then_screen=True)
+                self.assertEqual(run.call_count, 1)
+
     def test_report_renders_supplied_context_without_placeholders(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory); source=root/'steps.json'; output=root/'report.md'

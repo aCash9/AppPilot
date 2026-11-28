@@ -62,7 +62,8 @@ final class AppPilotTests: XCTestCase {
         var lastID: String?
         while !FileManager.default.fileExists(atPath: stopFile.path) {
             if !FileManager.default.fileExists(atPath: requestFile.path) {
-                Thread.sleep(forTimeInterval: 0.04)
+                // XCTest delivers external app-state changes through this run loop.
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
                 continue
             }
             let data: Data
@@ -73,7 +74,8 @@ final class AppPilotTests: XCTestCase {
             }
             let envelope = try JSONDecoder().decode(SessionEnvelope.self, from: data)
             if envelope.id == lastID {
-                Thread.sleep(forTimeInterval: 0.04)
+                // XCTest delivers external app-state changes through this run loop.
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
                 continue
             }
             guard !FileManager.default.fileExists(atPath: stopFile.path) else { return }
@@ -99,6 +101,9 @@ final class AppPilotTests: XCTestCase {
                     do {
                         if let delay = step.delay_ms, delay > 0 { Thread.sleep(forTimeInterval: Double(delay) / 1000) }
                         let result = try command(step)
+                        if result["error"] != nil {
+                            return result.merging(["results": results, "failed_index": index]) { _, value in value }
+                        }
                         results.append(["index": index, "op": step.op, "result": result])
                     } catch {
                         return ["results": results, "failed_index": index, "error": String(describing: error), "code": "driver_error"]
@@ -150,6 +155,7 @@ final class AppPilotTests: XCTestCase {
             let deadline = ProcessInfo.processInfo.systemUptime + number("timeout")
             repeat {
                 var screen = try command(probe)
+                if screen["error"] != nil { return screen }
                 attempts += 1
                 let nodes = screen["elements"] as? [[String: Any]] ?? []
                 let present = nodes.contains { $0["in_viewport"] as? Bool == true }
@@ -255,9 +261,28 @@ final class AppPilotTests: XCTestCase {
         guard !text("app").isEmpty else { throw Failure(message: "Explicit app bundle ID required for this XCTest operation") }
         phase("app_activation")
         let app = XCUIApplication(bundleIdentifier: text("app"))
-        if request.op == "apps.foreground" { return ["app": text("app"), "foreground": app.state == .runningForeground, "state": app.state.rawValue] }
+        if request.op == "apps.foreground" {
+            let state = app.state
+            return ["app": text("app"), "foreground": state == .runningForeground, "state": state.rawValue]
+        }
+        if request.op == "ui.landmark" {
+            guard app.state == .runningForeground, !text("text").isEmpty else { return ["visible": false] }
+            let query = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", text("text")))
+            return ["visible": query.count == 1 && query.firstMatch.isHittable]
+        }
         if request.op == "apps.terminate" { app.terminate(); return ["terminated": text("app")] }
-        guard app.state != .notRunning && app.state != .unknown else { throw Failure(message: "Requested app is not running; launch it explicitly first") }
+        var state = app.state
+        if state == .notRunning || state == .unknown {
+            // A simctl launch may precede delivery of XCTest's process notification.
+            _ = app.wait(for: .runningForeground, timeout: 1)
+            state = app.state
+            if state == .notRunning || state == .unknown {
+                let unknown = state == .unknown
+                return ["error": unknown ? "XCTest could not determine app state" : "XCTest reports the app is not running",
+                        "code": unknown ? "app_state_unknown" : "app_not_running",
+                        "app": text("app"), "state": state.rawValue, "action": "not_attempted"]
+            }
+        }
         if request.op == "ui.transition" && app.state != .runningForeground {
             return ["verified": false, "action": "not_attempted", "reason": "app_not_active"]
         }
@@ -435,8 +460,12 @@ final class AppPilotTests: XCTestCase {
             let label = text(key + "_label")
             let kind = XCUIElement.ElementType(rawValue: UInt(number(key + "_type"))) ?? .any
             var query = app.descendants(matching: kind)
-            if !identifier.isEmpty { query = query.matching(identifier: identifier) }
-            else if !label.isEmpty { query = query.matching(NSPredicate(format: "label == %@", label)) }
+            if !identifier.isEmpty { query = query.matching(NSPredicate(format: "identifier == %@", identifier)) }
+            if key == "ref" && truth("resolved_unique_ref") && !identifier.isEmpty && kind != .any {
+                guard query.count == 1 else { throw Failure(message: "Semantic target is no longer unique") }
+                return query.firstMatch
+            }
+            if identifier.isEmpty && !label.isEmpty { query = query.matching(NSPredicate(format: "label == %@", label)) }
             let candidates = kind == .any && identifier.isEmpty && label.isEmpty ? allElements() : query.allElementsBoundByIndex
             let matches = candidates.filter { fingerprint($0.elementType, $0.identifier, $0.label, $0.frame) == ref }
             guard matches.count == 1, matches[0].exists else { throw Failure(message: "Stale or ambiguous ref; take a fresh ui.tree and select a unique ref") }

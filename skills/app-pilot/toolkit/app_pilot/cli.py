@@ -27,6 +27,19 @@ def emit_result(options, value):
     emit(value)
 
 
+def observed_result(options, operation, args, value):
+    journal = getattr(options, 'journal', None)
+    if journal:
+        try:
+            note = journal.observe(operation, args, value)
+        except (OSError, ValueError) as error:
+            note = {'status': 'uncaptured', 'reason': str(error)}
+        if note:
+            options.navigation_metrics = {note['status']: 1}
+            value = dict(value, navigation_memory=note)
+    emit_result(options, {'ok': True, 'result': value})
+
+
 def sdk_path():
     value = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT')
     if value:
@@ -255,6 +268,9 @@ def parser():
         if name == 'screenshot': command.add_argument('--path', required=True)
         if name == 'type-text': command.add_argument('--text', required=True); command.add_argument('--submit', action='store_true')
         if name == 'tap':
+            command.add_argument('--learn', metavar='NAME', help='Capture this authorized navigation tap')
+            for flag in ('start-id', 'target-id', 'expected-id'):
+                command.add_argument('--' + flag)
             command.add_argument('--ref'); command.add_argument('--x', type=int); command.add_argument('--y', type=int)
     for name in ('ui-query', 'wait-for-text', 'wait-for-element', 'wait-for-screen', 'assert-visible', 'assert-not-visible'):
         command = commands.add_parser(name, help='Semantic UI check with a bounded deadline; unavailable trees never prove absence')
@@ -283,19 +299,41 @@ def parser():
     ios.add_argument('--output-dir', type=Path)
     end = commands.add_parser('end-run', help='Close the selected QA run’s iOS session')
     end.add_argument('--device', required=True)
-    for name in ('learn-transition', 'recall-transition', 'list-transitions'):
+    for name in ('learn-transition', 'recall-transition', 'list-transitions', 'save-observed-tap'):
         transition = commands.add_parser(name, help='Verify a single tap and its destination landmark')
         transition.add_argument('--device', required=True)
         transition.add_argument('--app', required=True)
         if name != 'list-transitions':
             transition.add_argument('--name', required=True)
             transition.add_argument('--timeout-ms', type=int, default=5000)
-        if name == 'learn-transition':
+        if name == 'save-observed-tap':
+            transition.add_argument('--receipt', required=True)
+        if name in ('learn-transition', 'save-observed-tap'):
             for landmark in ('start', 'target', 'expected'):
                 group = transition.add_mutually_exclusive_group(required=True)
                 for key in ('identifier', 'text'):
                     group.add_argument('--' + landmark + '-' + key, dest=landmark,
                                        type=lambda value, key=key: (key, value))
+    for name in ('share-route', 'find-route', 'recall-route', 'confirm-navigation'):
+        cmd = commands.add_parser(name)
+        cmd.add_argument('--device', required=True)
+        cmd.add_argument('--app', required=True)
+        if name != 'confirm-navigation':
+            cmd.add_argument('--project', type=Path, default=Path.cwd(), help='Root of the app checkout')
+        if name in ('recall-route', 'share-route'):
+            cmd.add_argument('--name', required=True)
+        if name == 'find-route':
+            cmd.add_argument('--goal', required=True)
+        if name == 'share-route':
+            cmd.add_argument('--via', nargs='+', required=True, help='Ordered locally verified navigation taps')
+            cmd.add_argument('--alias', action='append', default=[])
+            cmd.add_argument('--expectation')
+            cmd.add_argument('--source')
+        if name == 'recall-route':
+            cmd.add_argument('--timeout-ms', type=int, default=5000)
+        if name == 'confirm-navigation':
+            cmd.add_argument('--receipt', required=True)
+            cmd.add_argument('--expected-id', required=True)
     for command in commands.choices.values():
         if any(action.dest == 'device' for action in command._actions):
             command.add_argument('--step', type=int, help='One-based observation number in steps.json')
@@ -308,6 +346,35 @@ def device_command(options, run_dir, timings):
         if run_dir:
             return get_backend(options.device, run_dir)
         return get_backend(options.device)
+    if options.command in ('share-route', 'find-route', 'recall-route', 'confirm-navigation', 'save-observed-tap'):
+        from . import catalog
+        backend = selected_backend()
+        if options.command == 'share-route':
+            value = catalog.share(options)
+            options.navigation_metrics = {'shared_routes': 1}
+        elif options.command == 'find-route':
+            value = catalog.find(options)
+        elif options.command == 'recall-route':
+            value = catalog.recall(backend, options, timings)
+            options.navigation_metrics = dict(verified_taps=len(value['completed']), skipped_taps=value['skipped'],
+                                              reached_destination=value['verified'])
+        else:
+            save = catalog.confirm if options.command == 'confirm-navigation' else catalog.save_observed
+            value = save(backend, options, run_dir)
+            options.navigation_metrics = {'learned_taps': int(value.get('memory_saved', False))}
+        ok = value.get('verified', True)
+        emit({'ok': ok, 'result': value})
+        return 0 if ok else 2
+    if options.command == 'tap':
+        if options.learn:
+            from .catalog import capture
+            value = capture(selected_backend(), options, run_dir)
+            options.navigation_metrics = {'learned_taps': int(value.get('memory_saved', False))}
+            ok = value.get('verified') or bool(value.get('receipt'))
+            emit({'ok': ok, 'result': value})
+            return 0 if ok else 2
+        if options.start_id or options.expected_id or options.target_id:
+            raise QAError('invalid_argument', 'Navigation landmarks require --learn')
     if options.command == 'end-run':
         if not run_dir:
             raise QAError('invalid_argument', 'Pass the run directory to end-run')
@@ -315,6 +382,8 @@ def device_command(options, run_dir, timings):
             value = selected_backend().close_session()
         else:
             value = {'closed': False}
+        from .metrics import events_for, navigation_summary
+        value['navigation_memory'] = navigation_summary(events_for(run_dir))
         emit({'ok': True, 'result': value})
         return 0
     if options.command in ('learn-transition', 'recall-transition', 'list-transitions'):
@@ -324,6 +393,8 @@ def device_command(options, run_dir, timings):
             emit({'ok': True, 'result': list_transitions(options.device, options.app)})
             return 0
         value = run_transition(selected_backend(), options.device, options)
+        if options.command == 'learn-transition':
+            options.navigation_metrics = {'learned_taps': int(value.get('memory_saved', False))}
         emit({'ok': value['verified'], 'result': value})
         return 0 if value['verified'] else 2
     if options.command == 'check-app':
@@ -345,8 +416,12 @@ def device_command(options, run_dir, timings):
         operation = {'ui-screen': 'ui.screen', 'ui-tree': 'ui.tree', 'screenshot': 'screen.screenshot', 'tap': 'ui.tap', 'type-text': 'input.text'}[options.command]
         arguments = {key: getattr(options, key) for key in ('app', 'path', 'ref', 'x', 'y', 'text', 'submit') if getattr(options, key, None) is not None}
         validate_request(operation, arguments)
-        value = dispatch(selected_backend(), options.device, operation, arguments)
-        emit_result(options, {'ok': True, 'result': value})
+        backend = selected_backend()
+        if options.command == 'ui-screen':
+            value = read_viewport(options, backend, arguments)
+        else:
+            value = dispatch(backend, options.device, operation, arguments)
+        observed_result(options, operation, arguments, value)
         return 0
     if options.command in ('ui-query', 'wait-for-text', 'wait-for-element', 'wait-for-screen', 'assert-visible', 'assert-not-visible'):
         from .observation import observe, wait_for
@@ -359,6 +434,9 @@ def device_command(options, run_dir, timings):
         else:
             mode = 'absent' if options.command == 'assert-not-visible' else 'present' if options.command == 'wait-for-element' else 'visible'
             value = wait_for(backend, selector, options.app, mode, options.timeout, options.interval)
+        if (options.command == 'ui-query' and getattr(options, 'journal', None)
+                and options.journal.previous.get('app') == options.app and value.get('tree_status') == 'available'):
+            options.journal.next = options.journal.previous
         emit_result(options, {'ok': True, 'result': value})
         return 0
     if options.command == 'call':
@@ -378,7 +456,7 @@ def device_command(options, run_dir, timings):
             value = backend.native(options.operation, arguments, then_screen=True)
         else:
             value = dispatch(backend, options.device, options.operation, arguments)
-        emit_result(options, {'ok': True, 'result': value})
+        observed_result(options, options.operation, arguments, value)
         return 0
     if options.command == 'batch':
         path = Path(options.file)
@@ -450,10 +528,16 @@ def main(argv=None):
             metrics_dir = run_dir
         if options.step is not None and options.step < 1:
             raise QAError('invalid_argument', 'Use a positive observation number')
+        if run_dir:
+            from .tap_journal import Journal
+            try:
+                options.journal = Journal(run_dir, options.device)
+            except (OSError, ValueError) as error:
+                print('Navigation capture unavailable: ' + str(error), file=sys.stderr)
         code = device_command(options, run_dir, timings)
         if code == 0:
             outcome = 'completed'
-        elif options.command in ('learn-transition', 'recall-transition'):
+        elif options.command in ('learn-transition', 'recall-transition', 'recall-route', 'confirm-navigation'):
             outcome = 'unverified'
         return code
     except QAError as error:
@@ -474,6 +558,11 @@ def main(argv=None):
 
     finally:
         if metrics_dir is not None:
+            if getattr(options, 'journal', None):
+                try:
+                    options.journal.finish()
+                except (OSError, ValueError) as error:
+                    print('Navigation capture unavailable: ' + str(error), file=sys.stderr)
             from .metrics import record
             try:
                 record(metrics_dir, options, instant, time.monotonic_ns() - started, outcome, timings)

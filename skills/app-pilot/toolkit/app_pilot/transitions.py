@@ -21,12 +21,16 @@ def list_transitions(device, app):
     return {'transitions': sorted(path.stem for path in directory.glob('*.json'))}
 
 
-def execute(backend, device, app, selectors, timeout_ms):
+def validate_selectors(selectors):
     for selector in selectors:
         if (not isinstance(selector, dict) or len(selector) != 1
                 or next(iter(selector)) not in ('identifier', 'text')
                 or any(not isinstance(v, str) or not v.strip() or len(v) > 256 for v in selector.values())):
             raise QAError('invalid_argument', 'Each landmark needs one exact identifier or static text label')
+
+
+def execute(backend, device, app, selectors, timeout_ms):
+    validate_selectors(selectors)
     start, target, expected = selectors
     if device.startswith('android:'):
         result = backend.transition(app, start, target, expected, timeout_ms)

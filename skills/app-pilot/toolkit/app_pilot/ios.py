@@ -89,6 +89,9 @@ class Backend:
         except (OSError, plistlib.InvalidFileException) as error:
             raise QAError('setup_required', 'Cannot read configured XCTest run file: ' + str(error)) from error
         request_args = dict(args)
+        request_args.pop('resolved_unique_ref', None)
+        if _refreshed:
+            request_args['resolved_unique_ref'] = True
         cached = {}
         cache_path = self.state_dir / 'ios-refs' / (hashlib.sha256(self.device.encode()).hexdigest()[:20] + '.json')
         if any(key in args for key in ('ref', 'from_ref', 'to_ref')):
@@ -168,7 +171,7 @@ class Backend:
         started = time.monotonic()
         inspection = op in ('ui.screen', 'ui.tree', 'ui.wait')
         runner_timeout = args['timeout'] if op == 'ui.wait' else 180
-        budgets = {'startup': 60, 'runner': 20, 'app_activation': 20, 'lookup': 20, 'snapshot': 30, 'traversal': 20, 'complete': 30} if inspection or then_screen or op == 'ui.transition' else None
+        budgets = {'startup': 60, 'runner': 20, 'app_activation': 20, 'lookup': 20, 'snapshot': 30, 'traversal': 20, 'complete': 30} if inspection or then_screen or op in ('ui.transition', 'ui.landmark') else None
         if op == 'ui.transition':
             budgets['action'] = 20
             budgets['transition_destination'] = args['timeout_ms'] / 1000
@@ -230,7 +233,10 @@ class Backend:
         if 'error' in result:
             # The helper rejects stale refs before acting. Recover only exact,
             # unique semantic identity; never replay a crash or a partial journey.
-            if (not then_screen and not _refreshed and 'stale' in str(result['error']).lower()
+            rejected_before_action = (not then_screen or
+                                      (result.get('failed_index') == 0 and result.get('results') == []))
+            if (rejected_before_action and not _refreshed and command_error is None
+                    and 'stale or ambiguous ref' in str(result['error']).lower()
                     and op in ('ui.tap', 'ui.double_tap', 'ui.long_press', 'input.fill', 'input.text')
                     and cached.get('app') == args.get('app')):
                 old = cached.get('refs', {}).get(args.get('ref'), {})
@@ -240,10 +246,10 @@ class Backend:
                                and node.get('type') == old.get('type')]
                     if len(matches) == 1:
                         refreshed = dict(args, ref=matches[0]['ref'])
-                        recovered = self.native(op, refreshed, _refreshed=True)
+                        recovered = self.native(op, refreshed, _refreshed=True, then_screen=then_screen)
                         recovered['ref_recovery'] = 'One stale-ref refresh using unique identifier and type'
                         return recovered
-            details = {key: result[key] for key in ('results', 'failed_index') if key in result} or None
+            details = {key: result[key] for key in ('results', 'failed_index', 'state', 'app', 'action') if key in result} or None
             raise QAError(result.get('code', 'driver_error'), result['error'], details)
         if command_error is not None:
             raise command_error

@@ -14,7 +14,7 @@ flowchart LR
     CLI --> Android["Android emulator<br/>ADB and native helper"]
     CLI --> iOS["iOS simulator<br/>XCTest and simctl"]
     CLI -->|"Observations"| Agent
-    CLI <-->|"Learn and recall navigation"| Memory["Local app memory"]
+    CLI <-->|"Learn and recall navigation"| Memory["Local verified taps and team route catalog"]
     Agent --> Evidence["Run evidence<br/>Observations and screenshots"]
     Evidence --> Report["QA report"]
 ```
@@ -83,7 +83,10 @@ python3 skills/app-pilot/scripts/app_pilot.py recall-transition \
   --device ID --app APP_ID --run-dir "$RUN" --name open-search
 ```
 
-**Proposed automatic learning.** During a normal QA run, the agent marks an eligible navigation tap as reusable. AppPilot would save selectors from the verified before-and-after observations, with no second tap. Future runs would check saved recipes before rediscovering the route. The QA report would show what was learned, recalled, or stopped at an unexpected screen. Search queries and other test inputs stay specific to the current run.
+**Team routes.** Ordinary run-scoped ref taps can now return a review receipt from existing before/after viewport evidence. Confirm safe navigation with `save-observed-tap` and export it without repeating the action. End-run and developer metrics explain whether navigation was captured, learned, reused or shared. A developer can also learn a tap during the actual journey with `tap --learn`. For a newly discovered screen, use the returned capture ID to confirm a stable destination without repeating the action. Compose verified taps with `share-route`; it writes a reviewable catalog under the app checkout’s `.app-pilot/<platform>/<app-id>/`. Review and share that directory through your team's normal source control workflow. Private observations and captures stay in the run directory.
+
+On a teammate's first run, the skill searches the checkout for a matching feature or alias, recognizes the current checkpoint and executes the remaining verified navigation in one CLI call. It stops at an unfamiliar screen or an uncertain outcome. Developer metrics count learned, reused and skipped taps. See the [team navigation walkthrough](skills/app-pilot/references/team-navigation.md) for commands, catalog format and repair.
+
 
 ## CI and release
 

@@ -160,7 +160,8 @@ class IOSSession:
             phase_timeouts = phase_timeouts or {}
             phase_deadline = phase_started + phase_timeouts.get(phase, timeout)
             try:
-                atomic_json(request_path, {'id': identifier, 'request': request, 'deadline': deadline})
+                atomic_json(request_path, {'id': identifier, 'request': request,
+                                           'timeout_seconds': max(0, deadline - time.monotonic())})
                 while True:
                     update = _read(progress_path)
                     if update is not None and update['id'] == identifier and update != progress:
@@ -204,6 +205,8 @@ def _supervise(mailbox, config, argv):
         process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL, start_new_session=True)
         idle_deadline = time.monotonic() + _IDLE_SECONDS
+        request_id = None
+        request_deadline = None
         while True:
             exit_code = process.poll()
             if exit_code is not None:
@@ -215,7 +218,11 @@ def _supervise(mailbox, config, argv):
             now = time.monotonic()
             request = _read(mailbox / 'request.json')
             if request is not None and not (mailbox / 'result.json').exists():
-                if now >= request['deadline']:
+                # macOS Python 3.9 monotonic epochs can differ between CLI processes.
+                if request['id'] != request_id:
+                    request_id = request['id']
+                    request_deadline = now + request['timeout_seconds']
+                if now >= request_deadline:
                     reason = 'request_deadline'
                     mark_stop(mailbox)
                     break
