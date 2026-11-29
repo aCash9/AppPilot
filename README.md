@@ -37,6 +37,8 @@ Node/npm is used by the installer. At runtime, the agent needs local shell acces
 | Android emulator, API 26+ | macOS or Linux, Python 3.9+, and Android platform-tools. Build the optional helper with `build-android-helper` using an installed JDK and SDK. Authorize helper installation for device-side transitions, Unicode input, and advanced gestures. |
 | iOS simulator, iOS 17+ | macOS, Python 3.9+, full Xcode, and an installed simulator runtime. Build with `build-ios-helper` and authorize XCTest helper setup on first use. |
 
+After updating AppPilot on a Mac with an older iOS helper, run `build-ios-helper` again to select the updated runner. It tracks foreground changes when an app launches after the XCTest session has started. If you set `APP_PILOT_XCTESTRUN` explicitly, point it at the new build.
+
 Boot the target and install your app build, then give the agent the app ID and acceptance criteria.
 
 > Use AppPilot to test search in `com.example.catalog` on the booted emulator. Open Search, enter “desk lamp,” and verify that the results screen displays the query and at least one matching product. Include the app build, the result, and a screenshot.
@@ -60,33 +62,15 @@ Run artifacts live under `~/Documents/app-pilot/<app-name>/runs/<run-id>/`. The 
 
 ## Navigation memory
 
-**Available today through explicit commands.** AppPilot saves a single verified navigation tap as a recipe scoped to its platform and app. A recipe contains the starting landmark, tap target, expected destination, and last verified build. Use stable identifiers or exact static labels.
+AppPilot can learn a route during an ordinary QA task. For example, one agent can learn how to open a payment filter sheet, and a teammate can use that route on their first run.
 
-```mermaid
-flowchart LR
-    First["First run<br/>learn-transition"] --> Verify["Check the live start and target<br/>Tap once and verify destination"]
-    Verify -->|"Verified"| Store["Save or refresh recipe"]
-    Store -->|"Later run"| Recall["list-transitions<br/>recall-transition"]
-    Recall --> Verify
-    Verify -->|"Unexpected state"| Inspect["Return outcome for fresh inspection"]
-```
+1. **Capture the tap.** Use the same `--run-dir` for a full `ui-screen`, a tap on a unique element ref, and the resulting full viewport. On iOS, `call ui.tap --then-screen` combines the last two operations. When the observations identify a new, unique destination landmark, the CLI returns a `review_navigation` receipt.
+2. **Save and share.** While the destination is visible, the agent uses `save-observed-tap` to verify stable identifiers or exact static labels and save the tap locally. `share-route` composes saved taps into a route under `.app-pilot/<platform>/<app-id>/` in the app checkout. Review that directory and share it through source control. Screenshots and capture receipts stay in the local run folder.
+3. **Reuse on the next run.** The agent searches the checkout by feature name or alias with `find-route`, then calls `recall-route`. AppPilot recognizes the current checkpoint, skips any completed prefix, and verifies each remaining tap against the live app. An unfamiliar screen or uncertain action outcome stops the route for inspection.
 
-For a catalog app, learn **Home → Search**. On recall, AppPilot checks the Home landmark, resolves the Search button, taps once, and verifies that the search field appears. The agent supplies the current test query and checks the results live.
+To check whether memory helped, open `developer-metrics.md` in each run folder. On the learning run, look for **locally learned taps** and a **route export**. On the teammate’s run, look for **reused and verified taps**. A receipt alone means there is a candidate awaiting review. `end-run` also returns a navigation summary, including when nothing was saved.
 
-```sh
-python3 skills/app-pilot/scripts/app_pilot.py learn-transition \
-  --device ID --app APP_ID --run-dir "$RUN" --name open-search \
-  --start-identifier home --target-identifier search-button \
-  --expected-identifier search-field
-python3 skills/app-pilot/scripts/app_pilot.py list-transitions --device ID --app APP_ID
-python3 skills/app-pilot/scripts/app_pilot.py recall-transition \
-  --device ID --app APP_ID --run-dir "$RUN" --name open-search
-```
-
-**Team routes.** Ordinary run-scoped ref taps can now return a review receipt from existing before/after viewport evidence. Confirm safe navigation with `save-observed-tap` and export it without repeating the action. End-run and developer metrics explain whether navigation was captured, learned, reused or shared. A developer can also learn a tap during the actual journey with `tap --learn`. For a newly discovered screen, use the returned capture ID to confirm a stable destination without repeating the action. Compose verified taps with `share-route`; it writes a reviewable catalog under the app checkout’s `.app-pilot/<platform>/<app-id>/`. Review and share that directory through your team's normal source control workflow. Private observations and captures stay in the run directory.
-
-On a teammate's first run, the skill searches the checkout for a matching feature or alias, recognizes the current checkpoint and executes the remaining verified navigation in one CLI call. It stops at an unfamiliar screen or an uncertain outcome. Developer metrics count learned, reused and skipped taps. See the [team navigation walkthrough](skills/app-pilot/references/team-navigation.md) for commands, catalog format and repair.
-
+For explicitly planned navigation, `learn-transition` and `tap --learn` can learn a tap as it is performed. Use `list-transitions` and `recall-transition` for local single-tap recipes. [Command examples and catalog format](skills/app-pilot/references/team-navigation.md)
 
 ## CI and release
 
