@@ -173,7 +173,8 @@ final class AppPilotTests: XCTestCase {
     private func landmarks(_ app: XCUIApplication) -> [[String: Any]] {
         guard let snapshot = try? app.snapshot() else { return [] }
         let vocabulary: Set<String> = ["home", "shop", "account", "profile", "search", "cart",
-                                       "wallet", "library", "favorites", "debug", "debug settings", "environments"]
+                                       "wallet", "library", "favorites", "debug", "debug settings", "environments",
+                                       "back", "close", "help", "support", "settings", "orders"]
         var pending = snapshot.children
         var result: [[String: Any]] = []
         var visited = 0

@@ -29,6 +29,7 @@ class Backend:
             fields = dict(p.split(':', 1) for p in parts[2:] if ':' in p)
             result.append(dict(id='android:' + parts[0], platform='android',
                                name=fields.get('model', parts[0]).replace('_', ' '),
+                               usb=bool(fields.get('usb')),
                                state=parts[1], kind='emulator' if parts[0].startswith('emulator-') else 'device'))
         return result
 

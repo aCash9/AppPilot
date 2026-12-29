@@ -1,5 +1,6 @@
 """Conservative local classification. Unknown observations never become actions."""
-from collections import deque
+import heapq
+import json
 
 
 MAX_STEPS = 256
@@ -52,6 +53,19 @@ def infer_navigation(info, size, scale, coords, source, destination):
         if (len(rows) != 1 or origin != 'account' or end != 'debug_settings' or
                 not any(n == 'environments' for n,*_ in after)):
             return None
+    elif key in ('back', 'close', 'help', 'support', 'settings', 'orders'):
+        # Only toolbar buttons between independently recognized screens.
+        # Never infer the destination of an unfamiliar dismiss action.
+        if not source or not destination or source == destination or py > h*.19:
+            return None
+        matches = [b for n,b,button,_ in before if n == key and button]
+        if len(matches) != 1 or matches[0][1]+matches[0][3] > h*.19:
+            return None
+        if key not in ('back', 'close') and destination != key:
+            return None
+        if any(n == key and b == matches[0] for n,b,_,_ in after):
+            return None
+        return key, destination, None, None, None, matches[0]
     elif key in TABS:
         names = [n for n,_,_ in old]
         if (py < h*.8 or len(names) < 2 or len(set(names)) != len(names) or
@@ -83,20 +97,65 @@ def infer_navigation(info, size, scale, coords, source, destination):
             None if source else origin, None if source else landmark, rows[0] if key == 'debug' else None)
 
 
+def edge_cost(key, item):
+    """Prioritize verified predictable paths over conditional tab restores."""
+    if item.get('status') in ('blocked', 'stale', 'retired'):
+        return None
+    failures = item.get('failures', 0)
+    penalty = 4 * failures / (1 + failures + item.get('successes', 0))
+    return round(1 + penalty + (4 if '_restored_' in key else 0), 4)
+
+
 def paths(screens, start):
-    """Shortest connected verified paths. No setup, raw observations or setting edges."""
+    """Least-cost verified paths within the action limit."""
     if start not in screens:
         return {}
-    found = {start: []}
-    queue = deque([start])
+    found = {}
+    queue = [(0, start, [])]
     while queue:
-        source = queue.popleft()
-        if len(found[source]) >= MAX_STEPS:
+        cost, source, route = heapq.heappop(queue)
+        if source in found:
+            continue
+        found[source] = route
+        if len(route) >= MAX_STEPS:
             continue
         for key, item in screens[source]['controls'].items():
             end = item.get('to')
-            if end in screens and end not in found:
-                found[end] = found[source]+[source+'.'+key]
-                queue.append(end)
+            weight = edge_cost(key, item)
+            if end in screens and end not in found and weight is not None:
+                heapq.heappush(queue, (cost + weight, end, route + [source+'.'+key]))
     del found[start]
     return found
+
+def saved_layouts(state, app, exclude=None):
+    """Read compatible device memories without depending on generated exports."""
+    for path in sorted((state/'visual').glob('*/*.json')):
+        if path == exclude:
+            continue
+        try:
+            memory = json.loads(path.read_text())
+            scope = memory['scope']
+            if scope['app'] == app and 'zoom' in scope:
+                yield path.stem, memory
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+
+
+def navigation_hints(state, app, path, screens, source=None):
+    """Return names only. Bindings and authorization stay device-local."""
+    hints = set()
+    for _, memory in saved_layouts(state, app, path):
+        try:
+            other = memory['screens']
+            for name, screen in other.items():
+                if source and source != name:
+                    continue
+                local = screens.get(name, {}).get('controls', {})
+                for key, item in screen['controls'].items():
+                    dest = item.get('to')
+                    if (dest in other and item.get('status', 'verified') == 'verified'
+                            and local.get(key, {}).get('to') != dest):
+                        hints.add((name, key, dest))
+        except (KeyError, TypeError, AttributeError):
+            continue
+    return sorted(hints)

@@ -13,7 +13,7 @@ from .core import QAError, atomic_json, process_deadline, validate_request, writ
 from .metadata import app_info
 from .paths import state_root, start_run
 from .pixels import Frame, require
-from .navigation import infer_navigation, paths, MAX_STEPS
+from .navigation import infer_navigation, navigation_hints, paths, MAX_STEPS
 from .journey import Journey
 from .reporting import generate_report
 
@@ -166,14 +166,47 @@ class Session:
         self.observations = self.memory.setdefault('observations', {})
         self.routes = self.memory['routes']
         self.screens = self.memory['screens']
+        self.action_ms = None
         self.capture()
         self.record('Start', actual='Selected installed build')
         here = self.identify()
         journeys = {key: steps for key, steps in self.routes.items()
                     if here and steps and steps[0].startswith(here+'.')}
-        return dict(run=str(self.run), build=self.build, zoom=scope['zoom'], flows=sorted(self.flows),
+        return dict(layout=self.path.stem[:7],
+                    hints=navigation_hints(state_root(), self.app, self.path, self.screens, here)[:12],
+                    run=str(self.run), build=self.build, zoom=scope['zoom'], flows=sorted(self.flows),
                     reachable=paths(self.screens, here), observations=len(self.observations),
                     screens=sorted(self.screens), journeys=dict(list(journeys.items())[-8:]), **self.view())
+
+    def persist(self):
+        atomic_json(self.path, self.memory)
+
+    def outcome(self, item, status):
+        now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        if item.get('status') != status:
+            history = item.setdefault('history', [])
+            history.append(dict(at=now, status=status))
+            del history[:-20]
+        item['status'] = status
+        if status == 'verified':
+            item['successes'] = item.get('successes', 0) + 1
+            item['last_verified'] = now
+            if self.action_ms is not None:
+                ms = self.action_ms
+                count = item.get('samples', 0)
+                item['mean_ms'] = round((item.get('mean_ms', 0)*count+ms)/(count+1))
+                item['samples'] = count+1
+        else:
+            item['failures'] = item.get('failures', 0) + 1
+
+    def restore_binding(self, item):
+        # A recovered destination clears quarantine, without inventing timing.
+        if item.get('status') == 'blocked':
+            item['status'] = 'verified'
+            history = item.setdefault('history', [])
+            history.append(dict(at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), status='recovered'))
+            del history[:-20]
+            self.persist()
 
     def capture(self):
         self.ready = False
@@ -260,7 +293,7 @@ class Session:
         require(all(n == name or self.frame.region(s['anchor']) != s['digest']
                     for n, s in self.screens.items()), 'Ambiguous screen. Choose distinct landmarks')
         self.screens[name] = dict(anchor=anchor, digest=digest, controls=items)
-        atomic_json(self.path, self.memory)
+        self.persist()
         if self.pending:
             self.pending = (*self.pending[:2], name)
         self.learn()
@@ -276,6 +309,8 @@ class Session:
             known = 'to' in control
             self.counts['replayed' if known else 'learned'] += 1
             control['to'] = dest
+            self.outcome(control, 'verified')
+            self.action_ms = None
             if self.chain and self.chain[-1][1] != source:
                 self.chain.clear()
             self.chain.append((source+'.'+key, dest))
@@ -287,7 +322,7 @@ class Session:
                 route = None
             else:
                 self.routes[route] = steps
-                atomic_json(self.path, self.memory)
+            self.persist()
             self.pending = None
             self.record('Verified '+source+'.'+key, actual=dest, route=route)
 
@@ -306,7 +341,7 @@ class Session:
         if len(self.observations) > 512:
             del self.observations[next(iter(self.observations))]
         self.counts['observed'] += 1
-        atomic_json(self.path, self.memory)
+        self.persist()
 
     def auto_learn(self, info):
         if not info or self.quiet is False:
@@ -319,7 +354,9 @@ class Session:
         if destination in self.screens and self.identify() != destination:
             return
         try:
-            self.confirm(key, destination, anchor, origin, landmark, guard=guard)
+            prior = self.screens.get(source, {}).get('controls', {}).get(key, {})
+            repair = prior.get('status') == 'stale' and prior.get('coords') != coords
+            self.confirm(key, destination, anchor, origin, landmark, guard=guard, repair=repair)
         except ValueError as error:
             self.record('Automatic navigation withheld', actual=str(error))
             return
@@ -359,6 +396,8 @@ class Session:
                     coordinates=list(values) if op != 'type' else [])
         if self.active_journey:
             self.active_journey.dispatching()
+        self.action_ms = None
+        started = time.monotonic()
         self.counts['inputs'] += 1
         try:
             result = self.device_call(operation, args)
@@ -372,6 +411,7 @@ class Session:
         if not self.phone:
             time.sleep(.25)
         self.capture()
+        self.action_ms = round((time.monotonic()-started)*1000)
         if not edge and op in ('tap', 'swipe'):
             self.candidate = (source, before, list(values))
         self.record('After '+name, candidate=bool(self.candidate), source=source)
@@ -400,23 +440,40 @@ class Session:
         source, key = component.split('.')
         item = self.screens[label(source)]['controls'][label(key)]
         dest = item.get('to') if destination is None else label(destination)
+        require(item.get('status') != 'blocked', 'Blocked route. Inspect and verify the prior destination before reuse')
         require(source != dest and item.get('to', dest) == dest, 'Conflicting navigation destination')
         require(self.ready and not self.pending, 'Inspect or resolve previous action before navigation')
         self.foreground()
         self.capture()
-        require(self.quiet is not False and self.identify() == source and self.target(item['coords'])['patch'] == item['patch'],
+        require(self.quiet is not False and self.identify() == source,
                 'Source or control changed. Inspect the new screenshot')
         guard = item.get('guard')
-        require(not guard or self.frame.region(guard['box']) == guard['digest'],
-                'Row label changed. Inspect before continuing')
+        guarded = not guard or self.frame.region(guard['box']) == guard['digest']
         coords = item['coords']
         known = dest in self.screens
-        result = self.act('tap' if len(coords) == 2 else 'swipe', *coords, edge=(source, key, dest))
-        if known and self.pending:
-            return self.wait(dest)
-        return result
+        if not guarded or self.target(coords)['patch'] != item['patch']:
+            if item.get('to'):
+                self.outcome(item, 'stale')
+                self.persist()
+            raise ValueError('Source or control changed. Inspect the new screenshot' if guarded
+                             else 'Row label changed. Inspect before continuing')
+        try:
+            result = self.act('tap' if len(coords) == 2 else 'swipe', *coords, edge=(source, key, dest))
+            if known and self.pending:
+                return self.wait(dest)
+            return result
+        except RestoredTab:
+            if item.get('to'):
+                item['failures'] = item.get('failures', 0)+1
+                self.persist()
+            raise
+        except (QAError, ValueError, OSError):
+            if item.get('to'):
+                self.outcome(item, 'blocked')
+                self.persist()
+            raise
 
-    def validate_path(self, route, setting=None):
+    def validate_path(self, route, setting=None, recovering=None):
         require(0 < len(route) <= MAX_STEPS, f'Use 1–{MAX_STEPS} verified steps')
         expected = None
         for component in route:
@@ -427,7 +484,10 @@ class Session:
             else:
                 require(component.count('.') == 1, 'Use screen.control')
                 source, key = component.split('.')
-                dest = self.screens[label(source)]['controls'][label(key)].get('to')
+                control = self.screens[label(source)]['controls'][label(key)]
+                require(control.get('status') != 'blocked' or component == recovering,
+                        'Blocked route. Verify the prior destination before reuse')
+                dest = control.get('to')
                 require(dest in self.screens, 'Missing verified destination for '+component)
             require(expected is None or source == expected, 'Disconnected route at '+component)
             expected = dest
@@ -458,7 +518,7 @@ class Session:
         require(not changes or changes == ['@'+name], 'One setting per setup flow. Match its name')
         end = self.validate_path(steps, name if changes else None)
         self.flows[name] = dict(steps=list(steps), setting=name if changes else None, end=end)
-        atomic_json(self.path, self.memory)
+        self.persist()
         return self.flows[name]
 
     def remember_setting(self, name, box):
@@ -482,7 +542,7 @@ class Session:
                                    target=self.target(coords, before))
         self.candidate = None
         self.chain.clear()
-        atomic_json(self.path, self.memory)
+        self.persist()
         self.record('Recorded selected value '+name, actual=source)
         return dict(setting=name, screen=source)
 
@@ -569,7 +629,7 @@ class Session:
                 return self.navigate(name)
         return self.replay(name, *then)
 
-    def confirm(self, key, destination, anchor, origin=None, landmark=None, *, guard=None):
+    def confirm(self, key, destination, anchor, origin=None, landmark=None, *, guard=None, repair=False):
         # Native evidence or explicit classification is required. Never promote a raw
         # action just because it changed pixels or landed on a familiar page.
         require(self.candidate and self.ready, 'No completed tap or swipe to confirm')
@@ -589,7 +649,16 @@ class Session:
         if guard:
             target['guard'] = dict(box=guard, digest=before.region(guard))
         prior = items.get(label(key))
-        require(not prior or (prior.get('to', destination) == destination and
+        if repair:
+            require(prior and prior.get('status') == 'stale' and prior.get('to') == destination
+                    and (not prior.get('guard') or guard is not None) and self.identify() == destination
+                    and len(prior['coords']) == len(coords)
+                    and (self.target(prior['coords'], before)['patch'] != prior['patch']
+                         or (prior.get('guard') and before.region(prior['guard']['box']) != prior['guard']['digest'])),
+                    'Repair requires a stale unguarded control and its verified original destination')
+            require(not any(k != key and v['coords'] == coords for k,v in items.items()),
+                    'Ambiguous replacement control')
+        require(repair or not prior or (prior.get('to', destination) == destination and
                               all(prior.get(k) == v for k, v in target.items())), 'Conflicting control')
         if self.identify() == destination or anchor is None:
             anchor = self.screens[destination]['anchor']
@@ -598,6 +667,11 @@ class Session:
         if source not in self.screens:
             require(self.frame.region(landmark) != digest, 'Source landmark still present')
             self.screens[source] = dict(anchor=landmark, digest=digest, controls=items)
+        if repair:
+            retired = self.memory.setdefault('retired', [])
+            retired.append(dict(source=source, action=key, binding=dict(prior, status='retired')))
+            del retired[:-64]
+            items[key] = dict(target, history=prior.get('history', [])[:])
         items.setdefault(key, target)
         self.candidate = None
         self.pending = (source, key, destination)
@@ -659,7 +733,7 @@ class Session:
                 self.record('Run-only action')
                 if op == 'skip':
                     return self.view()
-            elif op not in ('see','wait','settle','confirm','remember-setting','check','map','routes','flows','paths','observations'):
+            elif op not in ('see','wait','settle','confirm','repair','graph','remember-setting','check','map','routes','flows','paths','observations'):
                 self.candidate = None
                 self.chain.clear()
         if op == 'see':
@@ -693,6 +767,23 @@ class Session:
             return job.run(resume=True)
         if op == 'reach':
             return self.reach(*args)
+        if op == 'graph':
+            require(len(args) <= 1, 'Optional source screen')
+            return dict(layout=self.path.stem[:7],
+                        hints=navigation_hints(state_root(), self.app, self.path, self.screens, label(args[0]) if args else None))
+        if op == 'verify-arrival':
+            component, = args
+            source, key = component.split('.')
+            item = self.screens[label(source)]['controls'][label(key)]
+            require(item.get('status') == 'blocked' and not self.pending, 'No blocked arrival to verify')
+            self.foreground()
+            self.capture()
+            require(self.quiet is not False and self.identify() == item['to'], 'Destination not verified')
+            self.restore_binding(item)
+            return self.view()
+        if op == 'repair':
+            key, destination = args
+            return self.confirm(key, destination, None, repair=True)
         if op == 'paths':
             return paths(self.screens, self.identify())
         if op == 'observations':

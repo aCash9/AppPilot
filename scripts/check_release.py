@@ -25,7 +25,7 @@ def check():
     # does not claim to validate arbitrary YAML from other repositories.
     assert set(fields) <= {'name', 'description', 'compatibility', 'license'}
     assert len(body.splitlines()) <= 100, 'Keep the entrypoint focused'
-    allowed = {'.py', '.md', '.java', '.swift', '.xml', '.plist', '.txt'}
+    allowed = {'.py', '.md', '.java', '.swift', '.xml', '.plist', '.txt', '.html'}
     files = []
     for path in SKILL.rglob('*'):
         if '__pycache__' in path.parts:

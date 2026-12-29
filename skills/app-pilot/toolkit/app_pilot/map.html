@@ -1,0 +1,112 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AppPilot · App Map</title>
+<style>
+*{box-sizing:border-box}body{background:#101a2a;color:#eef5ff;font:16px/1.5 system-ui;margin:4vh auto;padding:0 4%;max-width:1250px}
+small,strong,#route{color:#73e3cb}h1{margin:6px 0;overflow-wrap:anywhere}select,button{font:inherit;color:inherit;background:#24354f;border:1px solid #54708b;padding:7px;border-radius:9px;max-width:100%;cursor:pointer}
+label{display:inline-block;margin:5px 12px 5px 0}section{overflow:auto;background:#17253a;border-radius:16px;margin-top:18px;padding:16px}
+svg{display:block;margin:auto}text{fill:white;text-anchor:middle;font-size:14px}rect{fill:#273e5b;stroke:#7a98be;cursor:pointer}
+path{fill:none;stroke-width:2}table{width:100%;border-collapse:collapse;text-align:left}td,th{padding:10px;border-bottom:1px solid #304460;white-space:nowrap}
+p{color:#b9cce3}#route{font-size:18px}summary{cursor:pointer}
+</style>
+<small>APP PILOT &nbsp; / &nbsp; NAVIGATION</small><h1 id="app"></h1>
+<label>Layout <select id="device"></select></label>
+<small>Saved snapshot · Request a new map to refresh</small>
+<p id="stats"></p>
+<label>From <select id="from"></select></label><label>To <select id="to"></select></label>
+<button id="reverse">Reverse</button>
+<p id="route"></p>
+<section><svg id="canvas"></svg></section>
+<p>Choose a screen to start there. Mint shows the preferred path. Dashed arrows depend on restored state. Coral marks unavailable links. The combined view shows knowledge only.</p>
+<section><strong>Navigation links</strong><table><thead><tr><th>From</th><th>Action</th><th>To</th><th>Status</th><th>Verified / failed</th><th>Mean</th><th>Last verified</th></tr></thead><tbody id="rows"></tbody></table></section>
+<p id="gaps"></p><p>Counts start when tracking begins. Observations never authorize input. This map reflects explored screens only.</p>
+<script>
+const data=__GRAPH__, $=id=>document.getElementById(id), layouts=Object.entries(data.devices)
+const device=$('device'),src=$('from'),dst=$('to')
+$('app').textContent=data.app
+const prefs=new URLSearchParams(location.hash.slice(1))
+const title=k=>k.replaceAll('_',' ')
+for(const [k,d] of layouts) device.add(new Option(d.platform+' · '+k.slice(0,7)+' · '+d.zoom.viewport.join(' × ')+' '+(d.zoom.profile||''),k))
+device.add(new Option('All layouts · knowledge only','all'))
+function restore(el,key){if([...el.options].some(o=>o.value===prefs.get(key))) el.value=prefs.get(key)}
+restore(device,'layout')
+let nodes,edges
+function load(){
+ const selected=device.value==='all'?layouts:[ [device.value,data.devices[device.value]] ]
+ nodes=[...new Set(selected.flatMap(([,d])=>d.nodes))].sort()
+ edges=selected.flatMap(([k,d])=>d.edges.map(e=>({...e,layout:k.slice(0,7)})))
+ for(const el of [src,dst]){
+  el.replaceChildren()
+  for(const n of nodes) el.add(new Option(title(n),n))
+ }
+ src.value=nodes.includes('home')?'home':nodes[0]
+ dst.value=nodes.find(n=>n!==src.value)||src.value
+ restore(src,'from');restore(dst,'to')
+ $('stats').textContent=nodes.length+' screens · '+edges.length+' device links · '+selected.reduce((a,[,d])=>a+d.observations,0)+' distinct observations'
+ draw()
+}
+function compare(a,b){return a<b?-1:a>b?1:0}
+function plan(){
+ if(device.value==='all'||!nodes.length)return
+ const q=[[0,src.value,[]]],seen=new Set()
+ while(q.length){
+  q.sort((a,b)=>a[0]-b[0]||compare(a[1],b[1])||compare(a[2].map(e=>e.source+'.'+e.action).join(','),b[2].map(e=>e.source+'.'+e.action).join(',')))
+  const [cost,n,path]=q.shift()
+  if(seen.has(n))continue
+  if(n===dst.value)return path
+  seen.add(n)
+  if(path.length<data.limit)for(const e of edges)if(e.source===n&&e.cost)q.push([cost+e.cost,e.target,[...path,e]])
+ }
+}
+function svg(tag,attrs,text){
+ const el=document.createElementNS('http://www.w3.org/2000/svg',tag)
+ for(const [k,v] of Object.entries(attrs))el.setAttribute(k,v)
+ if(text)el.textContent=text
+ $('canvas').append(el);return el
+}
+function draw(){
+ const state=new URLSearchParams({layout:device.value,from:src.value,to:dst.value})
+ location.replace('#'+state)
+ const path=plan(),all=device.value==='all'
+ $('route').textContent=all?'Select one layout to plan a route':!nodes.length?'Explore the app to map the first screen':!path?'No eligible route':path.length?path.map(e=>e.source+'.'+e.action).join(' → ')+' → '+dst.value:'Already there'
+ const active=path||[], canvas=$('canvas')
+ canvas.replaceChildren()
+ const shown=nodes.length>20?nodes.filter(n=>[src.value,dst.value].includes(n)||edges.some(e=>(active.includes(e)||e.source===src.value||e.target===src.value)&&[e.source,e.target].includes(n))):nodes
+ const w=Math.max(690,shown.length*95),h=Math.max(300,w*.56)
+ canvas.setAttribute('width',w);canvas.setAttribute('height',h)
+ const points=new Map(shown.map((n,i)=>{const angle=2*Math.PI*i/shown.length;return [n,[w/2+(w/2-95)*Math.cos(angle),h/2+(h/2-40)*Math.sin(angle)]]}))
+ const used=new Set()
+ for(const e of [...edges].sort((a,b)=>Number(active.includes(b))-Number(active.includes(a)))){
+  const pair=e.source+'>'+e.target
+  if(!points.has(e.source)||!points.has(e.target)||used.has(pair))continue
+  used.add(pair)
+  const [x,y]=points.get(e.source),[u,v]=points.get(e.target)
+  const dx=u-x,dy=v-y,len=Math.hypot(dx,dy)||1
+  const a=(x+u)/2-52*dy/len,b=(y+v)/2+52*dx/len
+  const ang=Math.atan2(v-b,u-a),r=Math.min(78/Math.abs(Math.cos(ang)),23/Math.abs(Math.sin(ang)))
+  const tx=u-r*Math.cos(ang),ty=v-r*Math.sin(ang)
+  const color=active.includes(e)?'#73e3cb':e.cost?'#8ba9d4':'#ff917f'
+  svg('path',{d:`M${x} ${y} Q${a} ${b} ${tx} ${ty}`,stroke:color,'stroke-dasharray':e.conditional?'6 5':''})
+  svg('polygon',{points:'0,0 -12,6 -12,-6',fill:color,transform:`translate(${tx},${ty}) rotate(${ang*180/Math.PI})`})
+ }
+ for(const [n,[x,y]] of points){
+  const box=svg('rect',{x:x-76,y:y-21,width:152,height:42,rx:12})
+  box.onclick=()=>{src.value=n;draw()}
+  if(n===src.value)box.style.stroke='#73e3cb'
+  svg('text',{x,y:y+5,'pointer-events':'none'},title(n).slice(0,19))
+ }
+ $('rows').replaceChildren()
+ for(const e of edges){
+  const row=$('rows').insertRow()
+  if(active.includes(e))row.style.color='#73e3cb'
+  for(const value of [e.source,e.action,e.target,e.status+(e.conditional?' · conditional':'')+(all?' · '+e.layout:''),(e.successes||0)+' / '+(e.failures||0),e.mean_ms==null?'—':e.mean_ms+' ms',e.last_verified||'—'])row.insertCell().textContent=value
+  if(e.history?.length)row.insertCell().textContent=e.history.map(x=>x.at+' '+x.status).join(' · ')
+ }
+ $('gaps').textContent=(nodes.length>20?'Showing selected neighborhood and route. ':'')+'No eligible exit: '+(nodes.filter(n=>!edges.some(e=>e.source===n&&e.cost)).join(', ')||'none')
+}
+device.onchange=()=>{load();device.blur()}
+src.onchange=dst.onchange=event=>{draw();event.target.blur()}
+$('reverse').onclick=()=>{[src.value,dst.value]=[dst.value,src.value];draw()}
+load()
+</script>

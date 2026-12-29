@@ -70,7 +70,7 @@ def main(sandboxed=False):
                     if op == 'devices':
                         inventory.clear()
                         platform = args[0] if args else 'all'
-                        require(platform in ('ios', 'android', 'all', 'iphone'), 'Choose ios, android, all or iphone')
+                        require(platform in ('ios', 'android', 'all', 'iphone', 'android-phone'), 'Choose ios, android, android-phone, all or iphone')
                         if sandboxed and platform in ('ios','iphone'):
                             raise QAError('ios_host_required', 'Xcode services require host access. No discovery attempted.')
                         if platform == 'iphone':
@@ -83,7 +83,8 @@ def main(sandboxed=False):
                             else:
                                 result = discover(platform)
                         if not result['devices'] and not result['errors']:
-                            result['next'] = {'ios':'No booted simulator. Ask the developer to boot the target.',
+                            result['next'] = {'android-phone':'Unlock and authorize the phone. Check adb devices -l for a unique serial, device state and usb: path.',
+                                              'ios':'No booted simulator. Ask the developer to boot the target.',
                                               'iphone':'No eligible paired wired iPhone. Check USB and unlock the device.'}.get(
                                                   platform, 'No eligible running target. Check the requested device.')
                         inventory = {item['id'] for item in result['devices']}
@@ -97,6 +98,8 @@ def main(sandboxed=False):
                         if device.startswith('iphone:'):
                             from app_pilot.iphone import Phone
                             backend = Phone(device.split(':',1)[1], app)
+                        elif platform == 'android-phone':
+                            backend = get_backend(device, android_phone=True)
                         else:
                             backend = get_backend(device)
                         session = Session(backend, device, app, feature, *zoom)

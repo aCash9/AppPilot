@@ -90,6 +90,153 @@ class VisualTests(unittest.TestCase):
         self.assertEqual(self.do(['go','home.milo','chat'])['pending'], 'chat')
         self.do(['mark','chat',[0,0,20,20],{'next':[30,120,30,60]}])
 
+    def test_unavailable_viewer_never_blocks_learning_startup_or_replay(self):
+        maps = self.root/'state'/'maps'
+        maps.write_text('blocked')
+        with patch.dict(sys.modules, {'app_pilot.app_map': None}):
+            self.learn()
+            self.assertNotIn('app_map', self.s.finish())
+            self.start()
+            self.assertNotIn('app_map', self.do(['graph']))
+            self.assertEqual(self.do(['reach','chat'])['screen'],'chat')
+            self.assertNotIn('app_map', self.s.finish())
+        self.assertEqual(maps.read_text(),'blocked')
+
+    def test_app_map_is_derived_and_cross_device_hints_never_execute(self):
+        self.learn()
+        from app_pilot.app_map import export_map
+        state = self.root/'state'
+        self.assertFalse((state/'maps').exists())
+        graph = export_map(state, 'org.qa')
+        self.assertIn('milo', graph.read_text())
+        snapshot = graph.read_bytes()
+        before = self.s.path.read_bytes()
+        self.s.finish()
+        self.start('android:emulator-5554')
+        self.assertEqual(self.do(['graph', 'home'])['hints'], [('home','milo','chat')])
+        self.assertFalse(self.do(['map']))
+        self.assertFalse(self.do(['paths']))
+        with self.assertRaises(ValueError):
+            self.do(['reach','chat'])
+        self.assertFalse(self.device.actions)
+        self.do(['tap',25,100])
+        self.assertEqual(snapshot, graph.read_bytes())
+        export_map(state, 'org.qa')
+        self.assertIn('android', graph.read_text())
+        for private in ('ios-sim:test', 'coords', 'patch', 'digest', 'emulator-5554'):
+            self.assertNotIn(private, graph.read_text())
+        self.s.finish()
+        self.start()
+        self.assertEqual(before, self.s.path.read_bytes())
+        self.assertEqual(self.do(['paths'])['chat'], ['home.milo'])
+
+    def test_app_map_does_not_import_unrelated_app_or_promote_observations(self):
+        self.learn()
+        self.s.finish()
+        self.device = Device()
+        self.device.execute_old = self.device.execute
+        self.device.execute = lambda op,args: (dict(app='org.other', foreground=True)
+            if op == 'apps.foreground' else self.device.execute_old(op,args))
+        other = Session(self.device, 'ios-sim:test','org.other','Check')
+        self.addCleanup(lambda: other.lock.close())
+        self.assertEqual(other.open()['hints'],[])
+        other.handle(['tap', 25, 100])
+        from app_pilot.app_map import projection, export_map
+        layout = projection(other.memory)
+        self.assertEqual(layout['observations'],1)
+        self.assertEqual(layout['edges'],[])
+        self.assertNotIn('milo',export_map(self.root/'state', 'org.other').read_text())
+
+    def test_stale_edge_repair_requires_same_verified_destination(self):
+        self.learn()
+        self.s.finish()
+        self.start()
+        self.device.image = png(1, 7)
+        with self.assertRaisesRegex(ValueError,'control changed'):
+            self.do(['go','home.milo'])
+        self.assertFalse(self.do(['paths']))
+        self.assertFalse(self.device.actions)
+        self.do(['tap', 32, 110])
+        with self.assertRaises(ValueError):
+            self.do(['repair','milo','unknown'])
+        self.do(['repair','milo','chat'])
+        self.assertEqual(self.s.memory['retired'][0]['binding']['coords'],[40,100])
+        self.assertEqual(self.s.screens['home']['controls']['milo']['coords'],[32,110])
+        from app_pilot.app_map import projection
+        edge = projection(self.s.memory)['edges'][0]
+        self.assertEqual(edge['status'],'verified')
+        self.assertEqual([h['status'] for h in edge['history']],['verified','stale','verified'])
+        self.assertEqual(len(self.device.actions),1)
+
+    def test_blocked_edge_excluded_until_proven_arrival(self):
+        self.learn()
+        self.s.finish()
+        self.start()
+        self.device.crash = True
+        with self.assertRaises(QAError):
+            self.do(['go','home.milo'])
+        self.do(['see'])
+        self.assertFalse(self.do(['paths']))
+        with self.assertRaisesRegex(ValueError, 'Blocked route'):
+            self.do(['navigate','home.milo'])
+        with self.assertRaisesRegex(ValueError, 'Destination not verified'):
+            self.do(['verify-arrival','home.milo'])
+        self.device.image = png(3)
+        self.do(['verify-arrival','home.milo'])
+        item = self.s.screens['home']['controls']['milo']
+        self.assertEqual(item['status'],'verified')
+        self.assertEqual(item['failures'],1)
+        self.assertEqual(len(self.device.actions),1)
+
+    def test_toolbar_move_rebinds_only_via_fresh_guard_and_known_destination(self):
+        self.learn()
+        self.s.finish()
+        self.start()
+        self.device.image = png(3, 2, boundary=20)
+        self.do(['see'])
+        original = self.device.execute
+        def close(op,args):
+            result = original(op,args)
+            if op == 'ui.tap':
+                self.device.image = png()
+                button = dict(name='close',box=[args['x']-2,11,4,4],button=True,selected=False)
+                result['navigation'] = dict(before=[button],after=[dict(button,name='home',button=False)])
+            return result
+        self.device.execute = close
+        self.do(['tap',10,26])
+        self.assertEqual(self.do(['map'])['chat']['close'],'home')
+        self.device.image = png(3, 7, boundary=20)
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            self.do(['go','chat.close'])
+        self.do(['tap',60,26])
+        self.assertEqual(self.s.screens['chat']['controls']['close']['coords'],[60,26])
+        self.assertEqual(self.s.memory['retired'][0]['binding']['coords'],[10,26])
+
+    def test_planner_avoids_conditional_failed_and_stale_shortcuts(self):
+        from app_pilot.navigation import paths
+        choices = {'account_restored_debug':dict(to='debug'), 'account':dict(to='account')}
+        screens = dict(home=dict(controls=choices),account=dict(controls=dict(debug=dict(to='debug'))),
+                       debug=dict(controls={}))
+        self.assertEqual(paths(screens,'home')['debug'],['home.account','account.debug'])
+        choices['account']['status']='stale'
+        self.assertEqual(paths(screens,'home')['debug'],['home.account_restored_debug'])
+        choices['shortcut']=dict(to='debug',failures=5)
+        del choices['account']['status']
+        self.assertEqual(paths(screens,'home')['debug'],['home.account','account.debug'])
+        choices['shortcut']['successes']=100
+        self.assertEqual(paths(screens,'home')['debug'],['home.shortcut'])
+
+    def test_new_toolbar_learning_needs_native_and_visual_proof(self):
+        from app_pilot.navigation import infer_navigation
+        button = dict(name='close',box=[1,2,8,8],button=True,selected=False)
+        info = dict(before=[button],after=[dict(button,name='home',button=False)])
+        def infer(dest):
+            return infer_navigation(info,(80,160),2,[8,12],'chat',dest)
+        self.assertEqual(infer('home'),('close','home',None,None,None,[2,4,16,16]))
+        self.assertIsNone(infer(None))
+        info['after'].append(button)
+        self.assertIsNone(infer('home'))
+
     def test_replay_across_runs_and_report(self):
         self.learn()
         self.assertEqual(self.device.actions[0][1]['x'], 20)

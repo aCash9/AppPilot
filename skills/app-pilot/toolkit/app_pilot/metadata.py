@@ -22,7 +22,7 @@ def app_info(backend, device, app):
         raise QAError('invalid_argument', 'Provide a package/bundle identifier, not an app display name')
     entry = installed_entry(backend.execute('apps.list', {}), app)
     if entry is None:
-        raise QAError('app_not_installed', 'Ask the developer to install the new build on the selected emulator', {'app': app})
+        raise QAError('app_not_installed', 'Ask the developer to install the new build on the selected device', {'app': app})
     result = {'app': app, 'installed': True, 'version': None, 'build': None,
               'installed_at': None, 'updated_at': None}
     if device.startswith('android:'):

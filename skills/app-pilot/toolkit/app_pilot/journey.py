@@ -15,7 +15,8 @@ def signature(session, steps):
         source, key = step.split('.')
         control = session.screens[source]['controls'][key]
         screens = [session.screens[name] for name in (source, control['to'])]
-        items.append([step, control, [[s['anchor'], s['digest']] for s in screens]])
+        binding = {k: control[k] for k in ('coords', 'patch', 'guard', 'to') if k in control}
+        items.append([step, binding, [[s['anchor'], s['digest']] for s in screens]])
     return hashlib.sha256(json.dumps(items, sort_keys=True).encode()).hexdigest()
 
 
@@ -93,7 +94,8 @@ class Journey:
         steps = state['steps']
         require(state['phase'] != 'complete', 'Journey already complete')
         require(session.active_journey is None, 'Another journey is running')
-        session.validate_path(steps)
+        recovering = steps[len(state['checkpoints'])] if resume and state.get('dispatched') else None
+        session.validate_path(steps, recovering=recovering)
         require(signature(session, steps) == state['signature'], 'Navigation map changed. Inspect before continuing.')
         started = time.monotonic()
         if resume:
@@ -105,6 +107,8 @@ class Journey:
                         'Step may have executed. Reach its expected destination manually. Never repeat the action.')
                 require(not session.pending or session.pending[2] == state['expected'], 'Resolve unrelated pending input')
                 session.learn()
+                source, key = steps[len(state['checkpoints'])].split('.')
+                session.restore_binding(session.screens[source]['controls'][key])
                 self.checkpoint(recovered=True)
                 session.record('Recovered destination', actual=state['checkpoints'][-1]['screen'])
             else:

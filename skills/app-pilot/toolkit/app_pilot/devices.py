@@ -1,4 +1,5 @@
 """Local targets and helper configuration shared by the visual and archived runners."""
+from collections import Counter
 import hashlib
 import json
 import os
@@ -39,11 +40,29 @@ def doctor():
             'note': 'Tool presence does not verify device access or native helper readiness'}
 
 
-def get_backend(device, run_dir=None):
+def phone_serial(serial):
+    # Exclude TCP endpoints and wireless debugging service names.
+    return (re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,255}', serial)
+            and not serial.startswith('emulator-') and '_adb-tls-' not in serial)
+
+
+def usb_phones(inventory):
+    # ADB -s addresses a serial. Reject ambiguous serials across transports.
+    counts = Counter(d['id'] for d in inventory)
+    return [d for d in inventory if d.get('kind') == 'device' and d.get('state') == 'device'
+            and d.get('usb') is True and counts[d['id']] == 1
+            and phone_serial(d['id'].removeprefix('android:'))]
+
+
+def get_backend(device, run_dir=None, *, android_phone=False):
     if not isinstance(device, str) or ':' not in device:
         raise QAError('invalid_device', 'Use an explicit device ID returned by devices')
     kind, identifier = device.split(':', 1)
-    if kind not in ('android', 'ios-sim') or (kind == 'android' and not re.fullmatch(r'emulator-[0-9]+', identifier)) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}', identifier):
+    if kind == 'android':
+        valid = phone_serial(identifier) if android_phone else re.fullmatch(r'emulator-[0-9]+', identifier)
+        if not valid:
+            raise QAError('invalid_device', 'Select an Android ID from the requested inventory')
+    if kind not in ('android', 'ios-sim') or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}', identifier):
         raise QAError('invalid_device', 'Unknown platform prefix or invalid device identifier')
     root = state_root()
     if kind == 'ios-sim':
@@ -54,6 +73,8 @@ def get_backend(device, run_dir=None):
     state = root / hashlib.sha256(device.encode()).hexdigest()[:20]
     if kind == 'android':
         from .android import Backend
+        if android_phone and not any(d['id'] == device for d in usb_phones(Backend.discover())):
+            raise QAError('invalid_device', 'USB connection no longer confirmed. Rediscover the Android phone.')
         backend = Backend(identifier, state)
         backend.session_dir = run_dir
         return backend
@@ -72,7 +93,7 @@ def get_backend(device, run_dir=None):
 
 def discover(platform):
     devices, errors = [], []
-    if platform in ('all', 'android'):
+    if platform in ('all', 'android', 'android-phone'):
         from .android import Backend
         try:
             devices.extend(Backend.discover())
@@ -84,6 +105,8 @@ def discover(platform):
             devices.extend(ios.discover(include_physical=False))
         except QAError as error:
             errors.append({'platform': 'ios', **error.as_dict()})
+    if platform == 'android-phone':
+        return {'devices': usb_phones(devices), 'errors': errors}
     devices = [d for d in devices if (d.get('kind') == 'emulator' and d.get('state') == 'device') or (d.get('kind') == 'simulator' and d.get('state') == 'Booted')]
     return {'devices': devices, 'errors': errors}
 
