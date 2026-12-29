@@ -51,13 +51,17 @@ def check():
             destination = installed/source.relative_to(SKILL)
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, destination)
-        command = [sys.executable, str(installed/'scripts/app_pilot.py')]
+        pilot = [sys.executable, str(installed/'scripts/pilot.py')]
+        smoke = subprocess.run(pilot, input='["finish"]\n', cwd=temporary,
+                               capture_output=True, text=True, timeout=10)
+        assert smoke.returncode == 0, smoke.stderr
+        command = [sys.executable, str(installed/'archive/scripts/app_pilot.py')]
         for args in (['--version'], ['--help'], ['doctor'], ['capabilities']):
             result = subprocess.run(command + args, cwd=temporary, capture_output=True, text=True, timeout=20)
             assert result.returncode == 0, result.stderr + result.stdout
             if args[0] in ('doctor', 'capabilities'):
                 assert json.loads(result.stdout)['ok'] is True
-    print('Release package checks passed: %s source files; isolated CLI smoke passed' % len(files))
+    print('Release package checks passed: %s source files; isolated visual and archived CLI smoke passed' % len(files))
 
 
 if __name__ == '__main__':

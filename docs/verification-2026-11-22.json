@@ -1,0 +1,125 @@
+{
+  "project": "AppPilot",
+  "version": "0.1.0",
+  "review_date": "2026-11-22",
+  "distribution": "Private distribution intended; no open-source license selected; configured GitHub visibility not verified",
+  "implementation": "Own Python standard-library runtime and Java/Swift helpers; no external device engine",
+  "unit_tests": {
+    "passed": 116,
+    "command": "python3 -m unittest discover -s tests -v",
+    "host": "macOS, Python3.9.6",
+    "scope": "Local-QA runtime plus safety, metadata, reporting, semantic observations and packaging regressions"
+  },
+  "release_checks": {
+    "command": "python3 scripts/check_release.py",
+    "skill_source_files": 28,
+    "checks": [
+      "Plain-scalar skill metadata and local links",
+      "Python3.9 syntax",
+      "No source symlinks, personal host paths or generated distributable files",
+      "Clean copied skill runs help/version/doctor/capabilities"
+    ],
+    "yaml": "Skill metadata, GitHub workflow and Dependabot parsed with an existing YAML parser; no dependency added"
+  },
+  "builds": [
+    "Renamed Android helper compiled, locally development-signed and signature verified with installed SDK/JDK",
+    "Renamed iOS Simulator XCTest helper build-for-testing succeeded; not installed or executed during release audit"
+  ],
+  "installation": {
+    "installer": "skills@1.7.4, existing cached installation through offline npx",
+    "source": "Clean local directory; configured Git remote is reachable but empty",
+    "agents": "All agent IDs supported by that installer selected using --agent *",
+    "copy_entrypoints_smoked": 53,
+    "symlink_entrypoints_smoked": 3,
+    "checks": [
+      "doctor",
+      "capabilities"
+    ],
+    "meaning": "Installable paths and bundled runtime checked; no coding-agent reasoning or app journey inferred"
+  },
+  "previous_live_evidence": {
+    "note": "Historical pre-rename development evidence only; not a rerun of the final AppPilot release",
+    "checks": {
+      "android_emulator": {
+        "journey_checks_passed": 30,
+        "additional_regressions": [
+          "Empty-field Unicode append excludes hint",
+          "Stale refs refused",
+          "Structured log filters"
+        ],
+        "covered": [
+          "App control",
+          "UI refs",
+          "Unicode fill/append",
+          "Clipboard Unicode round trip",
+          "Tap/double-tap/drag/pinch/multipointer",
+          "PNG and transformed JPEG",
+          "Orientation",
+          "Emulator location/reset",
+          "Logs",
+          "Crash index"
+        ]
+      },
+      "ios_simulator": {
+        "native_journey_steps_passed": 10,
+        "assertions": {
+          "text": "हिन्दी 🌍 café",
+          "tap_count": 3
+        },
+        "covered": [
+          "App install/launch",
+          "UI tree",
+          "Screen size",
+          "Foreground candidate check",
+          "Ref tap/double-tap",
+          "Unicode fill/append",
+          "Clipboard",
+          "PNG screenshots",
+          "UUID-scoped crash discovery"
+        ],
+        "review_reproduction": {
+          "app": "Spendly",
+          "tree_elements": 43,
+          "version": "1.0",
+          "build": "1",
+          "actions": "Read-only tree and metadata; no app data mutation",
+          "original_blank_output_cause": "Not reproduced; remains unproven",
+          "semantic_wait": "Notes identifier matched on first attempt",
+          "app_scoped_logs": "5 records returned, scoped to Spendly executable; content not asserted"
+        }
+      }
+    }
+  },
+  "scope": "Local Android emulator API26+ and iOS Simulator17+ feature QA; developer-installed app; user-selected target and supplied expectations",
+  "scope_cleanup": [
+    "Removed dormant recording/file-transfer/folding/device-power and app-reset implementations",
+    "Removed physical-iOS backend and Android physical mock-location helper/permissions",
+    "Removed tests solely for retired functionality; retained negative public/backend scope checks",
+    "Moved generated helpers/state out of the installable skill and preserved old cache separately"
+  ],
+  "remaining_validation": [
+    "Hosted macOS/Linux Python3.9/3.13 CI has not run until upload",
+    "Authenticated private-Git installation not exercised because the configured remote has no refs",
+    "No end-to-end QA runs inside each supported coding agent",
+    "Final renamed helpers were built, not device-executed during this release audit",
+    "iOS startup instability may still block runs; keyboard hide/status unsupported; accessibility varies by app"
+  ],
+  "publication": "No commit, push or release created; existing configured origin was checked read-only",
+  "remote": {
+    "origin": "git@github.com:aCash9/AppPilot.git",
+    "read_check": "git ls-remote succeeded with no refs",
+    "mutation": "Remote was already configured when observed; audit did not create or change it"
+  },
+  "inspection_update": {
+    "date": "2026-11-22",
+    "checks": [
+      "Selector-scoped viewport waits and off-screen presence rejection",
+      "Complete viewport query versus unavailable/empty hierarchy semantics",
+      "Real subprocess phase timeout and outer-deadline enforcement",
+      "Phase-specific iOS timeout parsing without retries",
+      "iOS Simulator helper compiled with iterative immutable-snapshot inspection",
+      "Release package and whitespace checks passed"
+    ],
+    "live_validation": "No Lowe’s app or live simulator journey exercised during this fix; large-app snapshot completion remains environment-dependent"
+  }
+}

@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'skills/app-pilot/toolkit'))
 from app_pilot.core import QAError, validate_request
-from app_pilot.cli import get_backend
+from app_pilot.archive.cli import get_backend
 from app_pilot.android import Backend
 from app_pilot.observation import observe
 

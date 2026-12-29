@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills/app-pilot/toolkit'))
-from app_pilot import cli
+from app_pilot.archive import cli
 
 
 class DeveloperMetricsTests(unittest.TestCase):

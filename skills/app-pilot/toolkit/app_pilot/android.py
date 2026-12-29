@@ -226,7 +226,7 @@ class Backend:
             path = Path(args['path']).expanduser().absolute()
             if not path.is_file():
                 raise QAError('invalid_argument', 'Helper APK path is not a file')
-            from .cli import sdk_path
+            from .devices import sdk_path
             candidates = sorted((sdk_path() / 'build-tools').glob('*/aapt2'), reverse=True)
             if not candidates:
                 raise QAError('setup_required', 'Installed Android build-tools/aapt2 is required to verify the helper APK before installation')

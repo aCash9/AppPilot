@@ -40,7 +40,15 @@ final class AppPilotTests: XCTestCase {
                 throw Failure(message: "Missing APP_PILOT_REQUEST")
             }
             let request = try JSONDecoder().decode(Request.self, from: data)
+            #if targetEnvironment(simulator)
             let result = execute(request)
+            #else
+            if let token = environment["APP_PILOT_PHONE_SESSION"] {
+                try servePhone(token, initial: request)
+                return
+            }
+            let result = try phoneCommand(request)
+            #endif
             emit(result)
             if let error = result["error"] as? String { throw Failure(message: error) }
         } catch let error as DecodingError {
@@ -48,6 +56,143 @@ final class AppPilotTests: XCTestCase {
             throw error
         }
     }
+
+    #if !targetEnvironment(simulator)
+    // One private, single-use mailbox per wired session. A different request
+    // filename for every sequence prevents a retried read from replaying input.
+    private struct PhoneEnvelope: Decodable {
+        let sequence: Int
+        let expires: Double
+        let request: Request
+    }
+
+    private func servePhone(_ token: String, initial: Request) throws {
+        guard UUID(uuidString: token) != nil, initial.op == "phone.observe",
+              case let .string(bundle)? = initial.args["app"] else {
+            throw Failure(message: "Invalid phone session")
+        }
+        let manager = FileManager.default
+        let directory = manager.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent(token)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: directory) }
+        var request = initial
+        var sequence = 0
+        while true {
+            guard case let .string(app)? = request.args["app"], app == bundle else { return }
+            var reply = try phoneCommand(request, mailbox: true)
+            reply["sequence"] = sequence
+            let output = directory.appendingPathComponent("result.json")
+            try JSONSerialization.data(withJSONObject: reply).write(to: output, options: .atomic)
+            sequence += 1
+            let input = directory.appendingPathComponent("request-\(sequence).json")
+            let end = ProcessInfo.processInfo.systemUptime + 210
+            while true {
+                guard ProcessInfo.processInfo.systemUptime < end else { return }
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+                guard let data = try? Data(contentsOf: input),
+                      let envelope = try? JSONDecoder().decode(PhoneEnvelope.self, from: data) else { continue }
+                // CoreDevice checks the uploaded file even after we decode it.
+                // Retire only the previous, already acknowledged request.
+                if sequence > 1 {
+                    try? manager.removeItem(at: directory.appendingPathComponent("request-\(sequence-1).json"))
+                }
+                try manager.removeItem(at: output)
+                guard envelope.sequence == sequence, envelope.expires >= Date().timeIntervalSince1970,
+                      envelope.request.op != "phone.stop" else { return }
+                request = envelope.request
+                break
+            }
+        }
+    }
+
+    // Ignore small animated regions while waiting for a quiet frame. This
+    // heuristic never authorizes input or establishes that loading succeeded.
+    private func thumbnail(_ shot: XCUIScreenshot) -> [UInt8]? {
+        guard let image = shot.image.cgImage else { return nil }
+        var bytes = [UInt8](repeating: 0, count: 32 * 64)
+        let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let context = CGContext(data: raw.baseAddress, width: 32, height: 64, bitsPerComponent: 8,
+                    bytesPerRow: 32, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0) else { return false }
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: 32, height: 64))
+            return true
+        }
+        return ok ? bytes : nil
+    }
+
+    private func phoneCommand(_ request: Request, mailbox: Bool = false) throws -> [String: Any] {
+        guard case let .string(bundle)? = request.args["app"], !bundle.isEmpty,
+              ["phone.observe", "ui.tap", "ui.swipe", "ui.long_press", "input.text"].contains(request.op)
+        else { throw Failure(message: "Invalid physical iPhone request") }
+        let target = XCUIApplication(bundleIdentifier: bundle)
+        guard target.state == .runningForeground else {
+            return ["error": "Bring the selected app to the foreground", "code": "app_not_active"]
+        }
+        var navigation: Any?
+        if request.op != "phone.observe" {
+            let result = execute(request)
+            if result["error"] != nil { return result }
+            navigation = result["navigation"]
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.35))
+        }
+        guard target.state == .runningForeground else { throw Failure(message: "App left foreground") }
+        var shot = XCUIScreen.main.screenshot()
+        var quiet = false
+        let limit = ProcessInfo.processInfo.systemUptime + 1.6
+        while ProcessInfo.processInfo.systemUptime < limit {
+            let previous = thumbnail(shot)
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.22))
+            guard target.state == .runningForeground else { throw Failure(message: "App left foreground") }
+            shot = XCUIScreen.main.screenshot()
+            if let a = previous, let b = thumbnail(shot),
+               zip(a,b).filter({ abs(Int($0.0)-Int($0.1)) > 12 }).count <= 20 {
+                quiet = true
+                break
+            }
+        }
+        guard target.state == .runningForeground, let pixels = shot.image.cgImage else {
+            throw Failure(message: "Could not verify the app during capture")
+        }
+        var info: [String: Any] = ["pixel_width": pixels.width, "pixel_height": pixels.height, "scale": shot.image.scale]
+        info["navigation"] = navigation
+        if mailbox {
+            info["quiet"] = quiet
+            info["png"] = shot.pngRepresentation.base64EncodedString()
+            return info
+        }
+        let attachment = XCTAttachment(data: shot.pngRepresentation, uniformTypeIdentifier: "public.png")
+        attachment.name = "AppPilotFrame.png"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        return info
+    }
+    #endif
+
+    // Only static navigation vocabulary crosses the process boundary. Never
+    // export field values, search results, arbitrary identifiers or the tree.
+    private func landmarks(_ app: XCUIApplication) -> [[String: Any]] {
+        guard let snapshot = try? app.snapshot() else { return [] }
+        let vocabulary: Set<String> = ["home", "shop", "account", "profile", "search", "cart",
+                                       "wallet", "library", "favorites", "debug", "debug settings", "environments"]
+        var pending = snapshot.children
+        var result: [[String: Any]] = []
+        var visited = 0
+        while let item = pending.popLast() {
+            visited += 1
+            guard visited < 2500, result.count < 64 else { return [] }
+            if item.elementType == .alert || item.elementType == .sheet || item.elementType == .keyboard { return [] }
+            pending.append(contentsOf: item.children)
+            let name = item.label.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            let r = item.frame
+            guard vocabulary.contains(name), !r.isEmpty, snapshot.frame.contains(r),
+                  [.button, .staticText, .navigationBar, .cell].contains(item.elementType) else { continue }
+            result.append(["name": name, "button": item.elementType == .button || item.elementType == .cell,
+                           "selected": item.isSelected, "box": [r.minX, r.minY, r.width, r.height]])
+        }
+        return result
+    }
+
+
 
     private func serve(_ directory: URL) throws {
         sessionDirectory = directory
@@ -287,7 +432,11 @@ final class AppPilotTests: XCTestCase {
             return ["verified": false, "action": "not_attempted", "reason": "app_not_active"]
         }
         let activated = app.state != .runningForeground
+        #if targetEnvironment(simulator)
         if activated { app.activate() }
+        #else
+        guard !activated else { throw Failure(message: "Physical target lost foreground") }
+        #endif
         guard app.wait(for: .runningForeground, timeout: 10) else { throw Failure(message: "Could not activate explicitly requested app") }
         func report(_ data: [String: Any]) -> [String: Any] {
             var result = data
@@ -482,7 +631,14 @@ final class AppPilotTests: XCTestCase {
                 else { e.press(forDuration: duration) }
             } else {
                 let c = try coord(number("x"), number("y"))
-                if request.op == "ui.tap" { c.tap() }
+                if request.op == "ui.tap" {
+                    let before = landmarks(app)
+                    guard app.state == .runningForeground else { throw Failure(message: "App lost foreground") }
+                    c.tap()
+                    if !before.isEmpty && app.state == .runningForeground {
+                        return report(["performed": request.op, "navigation": ["before": before, "after": landmarks(app)]])
+                    }
+                }
                 else if request.op == "ui.double_tap" { c.doubleTap() }
                 else { c.press(forDuration: duration) }
             }

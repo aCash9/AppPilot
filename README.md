@@ -1,84 +1,140 @@
 # AppPilot
 
-AppPilot gives your coding agent tools to test a developer-installed app on a local Android emulator or iOS simulator. The agent follows your feature flow, verifies the outcome on the device, and delivers a report with screenshots.
+**Teach your coding agent a mobile journey once. Replay the verified steps locally and inspect the screenshots that matter.**
 
-[Quick start](#quick-start) · [Architecture](#architecture) · [Navigation memory](#navigation-memory) · [CI and release](#ci-and-release)
+AppPilot is a skill for testing developer-installed apps on an iOS Simulator, a wired iPhone or an Android emulator. Your agent explores unfamiliar screens, decides what to test and evaluates the result. A local Python runner handles device input, checks known destinations and saves evidence for each run.
 
-## Architecture
+> Use AppPilot on my running iOS simulator. In the demo store, open Account from Home, then open Preferences. Verify that notifications are enabled without changing them. Show me the evidence and return to Home.
+
+On a later run, you can ask for the same check without describing the route. AppPilot reuses verified navigation across app builds and reads the current state from the device.
+
+[Install](#install) · [Device setup](#device-setup) · [How replay works](#how-replay-works) · [Evidence](#evidence-and-privacy) · [Agent instructions](skills/app-pilot/SKILL.md)
+
+## Install
+
+Use Python 3.9+ and a coding agent that can keep a terminal session open and inspect local PNG files. The Python toolkit uses the standard library. No external device automation service is required.
+
+Clone the repository with an account that has access. From the checkout, install the skill using the skills installer, or point your agent directly at [SKILL.md](skills/app-pilot/SKILL.md).
+
+```sh
+git clone git@github.com:aCash9/AppPilot.git
+cd AppPilot
+npx skills add "$PWD" --skill app-pilot
+```
+
+The installer requires Node.js and npm. The complete portable skill lives in [skills/app-pilot](skills/app-pilot). Keep its scripts, toolkit and native sources together.
+
+## Device setup
+
+Install and open the app under test yourself. Tell the agent which app and device to use, what success looks like and which actions are permitted. If multiple targets match, select one explicitly.
+
+| Target | Requirements | First run |
+| --- | --- | --- |
+| iOS Simulator | macOS, full Xcode, booted iOS 17+ simulator | Build the simulator helper below. |
+| Wired iPhone | macOS, full Xcode, paired and unlocked iPhone, Developer Mode, signing team | Explicitly request the wired device and authorize helper signing and installation. |
+| Android emulator | macOS or Linux, Android platform-tools, running emulator | Basic gestures use ADB. Unicode input may require the optional [Android helper](skills/app-pilot/native/android/). |
+
+### iOS helpers
+
+Run the appropriate command from the repository root after authorizing setup. Replace the physical device placeholders with the raw UDID and team ID. Xcode may update provisioning profiles for the signed build.
+
+```sh
+# Simulator
+python3 -B skills/app-pilot/scripts/setup_ios.py
+
+# Wired iPhone
+python3 -B skills/app-pilot/scripts/setup_ios.py --iphone UDID --team TEAM_ID
+```
+
+First use installs the separate XCTest host and runner. Keep the selected app in the foreground. Trust and permission changes stay with the device owner. See [iOS setup](skills/app-pilot/native/ios/README.md) for signing and helper upgrades.
+
+### Start a test
+
+Normally the agent starts the runner. For direct use, launch one persistent process with writable stdin. Both iOS targets require host access to Xcode. In sandboxed Codex use `require_escalated` and `tty: true` at launch.
+
+```sh
+python3 -B skills/app-pilot/scripts/pilot.py --ios
+```
+
+Omit `--ios` for Android. Send one JSON array per line and wait for each reply. Use `["devices","ios"]` for simulators, `["devices","android"]` for emulators or `["devices","iphone"]` for explicitly requested wired phones. Ordinary discovery excludes physical phones.
+
+## How replay works
 
 ```mermaid
 flowchart LR
-    Dev["Developer<br/>Feature, target, expected outcome"] --> Agent["Coding agent<br/>Plans steps and evaluates results"]
-    Skill["AppPilot skill<br/>QA and reporting instructions"] --> Agent
-    Agent -->|"Inspect, act, wait, capture"| CLI["Local Python CLI"]
-    CLI --> Android["Android emulator<br/>ADB and native helper"]
-    CLI --> iOS["iOS simulator<br/>XCTest and simctl"]
-    CLI -->|"Observations"| Agent
-    CLI <-->|"Learn and recall navigation"| Memory["Local verified taps and team route catalog"]
-    Agent --> Evidence["Run evidence<br/>Observations and screenshots"]
-    Evidence --> Report["QA report"]
+    A[Agent sets a goal] --> B{Verified path?}
+    B -->|Yes| C[Run locally]
+    B -->|No| D[Explore with agent]
+    D --> E[Verify and save safe steps]
+    E --> C
+    C -->|Checkpoint| F[Save screenshot and progress]
+    F -->|More steps| C
+    F -->|Done| G[Agent reviews evidence]
+    C -->|Blocked| H[Hand control to agent]
+    H -->|Verified recovery| C
 ```
 
-The agent selects the requested target, verifies the installed build, opens a run, and follows the authorized journey. For each check it records the expected and observed result. The report renders those observations. Visibility on the current screen, persistence after relaunch, and cloud sync are separate checks.
+- **Learn.** Raw taps and swipes produce observations. Supported iOS tabs and static navigation can become reusable controls automatically when native landmarks and screenshots agree. Other controls may need explicit teaching. Dynamic product results, submissions and typed text stay out of reusable routes.
+- **Reuse.** Memory follows the app ID, device and zoom layout across builds. Each step checks the current screen, exact target pixels and destination. Changed content can stop replay. Keep zoom, appearance and orientation stable. For magnification modes with identical logical dimensions, use a separate named zoom profile.
+- **Verify.** A completed route establishes where the app went. The agent still checks whether the feature behaved as expected.
 
-## Quick start
+### Choose a journey
 
-**Private distribution only.** The owner must verify repository visibility and approve publication. For local development, run the installer from a separate project. After the reviewed skill is available in the private Git repository, install it using authenticated Git access.
+The following examples assume the corresponding screens and controls have already been verified. Use the names returned by your own session.
 
-```sh
-npx skills add /absolute/path/to/app-pilot --skill app-pilot
-npx skills add aCash9/AppPilot --skill app-pilot
-```
-
-Node/npm is used by the installer. At runtime, the agent needs local shell access to the emulator host, SDK access, and an image viewer. AppPilot bundles its Python toolkit and native helper sources. [Supported agents and installer options](https://github.com/vercel-labs/skills/blob/main/docs/commands.md)
-
-| Target | Runtime and helper setup |
+| Goal | Request |
 | --- | --- |
-| Android emulator, API 26+ | macOS or Linux, Python 3.9+, and Android platform-tools. Build the optional helper with `build-android-helper` using an installed JDK and SDK. Authorize helper installation for device-side transitions, Unicode input, and advanced gestures. |
-| iOS simulator, iOS 17+ | macOS, Python 3.9+, full Xcode, and an installed simulator runtime. Build with `build-ios-helper` and authorize XCTest helper setup on first use. |
+| Find verified paths from the current screen | `["paths"]` |
+| Reach a destination, allowing a verified restored tab | `["reach","preferences"]` |
+| Visit a screen and return in one request | `["visit","preferences","home"]` |
+| Require an exact regression sequence | `["navigate","home.account","account.preferences","preferences.home"]` |
+| Save the recently verified navigation chain | `["save-flow","review_preferences"]` |
+| Inspect a stopped journey | `["journey","JOURNEY_ID"]` |
+| Continue after resolving the blocker | `["resume","JOURNEY_ID"]` |
 
-After updating AppPilot on a Mac with an older iOS helper, run `build-ios-helper` again to select the updated runner. It tracks foreground changes when an app launches after the XCTest session has started. If you set `APP_PILOT_XCTESTRUN` explicitly, point it at the new build.
+AppPilot validates up to 256 navigation steps before starting. If step 70 stops, the agent receives the last verified checkpoint, expected destination, screenshot and dispatch status. After resolving the problem, the agent can resume on the same app, device and zoom profile, even in a fresh session. A possibly dispatched action is never resent. Its destination must be verified live before continuing.
 
-Boot the target and install your app build, then give the agent the app ID and acceptance criteria.
+Setting changes require separate authorization and a verified setup flow. Never use ordinary navigation to change an account, environment or permission. See the [skill workflow](skills/app-pilot/SKILL.md) for setup, recovery and assertions.
 
-> Use AppPilot to test search in `com.example.catalog` on the booted emulator. Open Search, enter “desk lamp,” and verify that the results screen displays the query and at least one matching product. Include the app build, the result, and a screenshot.
+## Evidence and privacy
 
-The agent uses `devices`, `app-info`, and `start-run` to establish the run. Use the exact device ID and one agent per target. AppPilot reports missing setup and keeps installation of the app under test in the developer’s hands. [Skill workflow](skills/app-pilot/SKILL.md) · [Helper setup and command reference](skills/app-pilot/references/tools.md)
+Each checkpoint has an image path and an evidence ID. After returning Home, the agent can still attach the Preferences screenshot to the right assertion. Pass the original ID, or a list of IDs for a comparison.
 
-### Screen reads and evidence
-
-```mermaid
-flowchart LR
-    Inspect["Agent needs screen content"] --> Query["Known control: ui-query<br/>Unfamiliar screen: ui-screen"]
-    Query -->|"Semantic result"| Next["Agent chooses next step"]
-    Query -->|"iOS semantic timeout"| Capture["Independent simctl screenshot"]
-    Capture -->|"Visual evidence; semantic result unknown"| Next
-    Next --> Check["Act once and verify the expected result"]
+```jsonl
+["check","passed","Notifications enabled","The switch is on","EVIDENCE_ID"]
+["finish"]
 ```
 
-On iOS, pass `--run-dir "$RUN"` to reuse the XCTest session across commands. Use `call ui.tap --then-screen` when the next decision needs the resulting viewport, and `end-run --device ID --run-dir "$RUN"` when done. After a mutation with an uncertain outcome, inspect the device before taking another action. Empty or truncated hierarchy data leaves absence unverified.
+Run artifacts stay under `~/Documents/app-pilot/<app-id>/runs/<run-id>/`.
 
-Run artifacts live under `~/Documents/app-pilot/<app-name>/runs/<run-id>/`. The agent records `steps.json`, captures screenshots in `evidence/`, and renders `report.md`. Commands using `--run-dir` record timings. Use `--step N` to associate a command with an observation and `developer-metrics --run-dir "$RUN"` to render the timing report. Keep evidence private and redact it before sharing. [Report schema](skills/app-pilot/references/report-format.md) · [Edge cases](skills/app-pilot/references/edge-cases.md)
+| Artifact | Contents |
+| --- | --- |
+| `report.md` | Recorded checks, outcomes and linked evidence |
+| `steps.json` | Action timeline, observations and timings |
+| `evidence/` | Original device screenshots |
+| `journeys/` | Durable navigation checkpoints and recovery state |
+| `developer-metrics.md` | Device time, local work, waiting time and replay counts |
 
-## Navigation memory
+Memory and helper builds live under `~/Documents/app-pilot/_runtime/`. Reusable maps store names, coordinates and region digests. Screenshots can contain personal data. Review them before sharing, and keep run directories, signing credentials and build products out of Git.
 
-AppPilot can learn a route during an ordinary QA task. For example, one agent can learn how to open a payment filter sheet, and a teammate can use that route on their first run.
+## Troubleshooting
 
-1. **Capture the tap.** Use the same `--run-dir` for a full `ui-screen`, a tap on a unique element ref, and the resulting full viewport. On iOS, `call ui.tap --then-screen` combines the last two operations. When the observations identify a new, unique destination landmark, the CLI returns a `review_navigation` receipt.
-2. **Save and share.** While the destination is visible, the agent uses `save-observed-tap` to verify stable identifiers or exact static labels and save the tap locally. `share-route` composes saved taps into a route under `.app-pilot/<platform>/<app-id>/` in the app checkout. Review that directory and share it through source control. Screenshots and capture receipts stay in the local run folder.
-3. **Reuse on the next run.** The agent searches the checkout by feature name or alias with `find-route`, then calls `recall-route`. AppPilot recognizes the current checkpoint, skips any completed prefix, and verifies each remaining tap against the live app. An unfamiliar screen or uncertain action outcome stops the route for inspection.
+| Symptom | Next step |
+| --- | --- |
+| `ios_host_required` | Relaunch with host access and repeat discovery. |
+| Discovery succeeds with no targets | Boot the intended simulator or emulator, or check USB pairing and unlock the selected phone. |
+| `device_busy` | Finish the owning session or wait for its idle timeout. Do not delete the lock. |
+| A landmark or target changed | Inspect the latest screenshot. Verify the new layout before teaching a new route. |
+| A device action timed out | Inspect the live state before continuing. Never repeat an uncertain input. |
 
-To check whether memory helped, open `developer-metrics.md` in each run folder. On the learning run, look for **locally learned taps** and a **route export**. On the teammate’s run, look for **reused and verified taps**. A receipt alone means there is a candidate awaiting review. `end-run` also returns a navigation summary, including when nothing was saved.
+## Development
 
-For explicitly planned navigation, `learn-transition` and `tap --learn` can learn a tap as it is performed. Use `list-transitions` and `recall-transition` for local single-tap recipes. [Command examples and catalog format](skills/app-pilot/references/team-navigation.md)
-
-## CI and release
-
-The **Checks** workflow runs the unit suite and release package validation on Linux and macOS with Python 3.9 and 3.13. The Linux Python 3.9 job uses Ubuntu 24.04. It runs on pushes, pull requests, and manual dispatch. Dependabot checks GitHub Actions dependencies monthly. [Workflow](.github/workflows/checks.yml) · [Dependabot config](.github/dependabot.yml)
-
-The self-contained skill lives in [`skills/app-pilot/`](skills/app-pilot/). Build helpers and store runtime state outside the skill. Before private distribution, run the checks below, verify hosted CI, and test installation from the reviewed Git ref. [Verification history](verification.json)
+Start with the [visual session](skills/app-pilot/toolkit/app_pilot/visual.py), [navigation graph](skills/app-pilot/toolkit/app_pilot/navigation.py) and [journey runner](skills/app-pilot/toolkit/app_pilot/journey.py). The [archived semantic CLI](skills/app-pilot/archive/legacy-workflow.md) has a separate entry point and route catalog.
 
 ```sh
-python3 -m unittest discover -s tests -v
-python3 scripts/check_release.py
+python3 -B -m unittest discover -s tests -p test_visual.py
+python3 -B -m unittest discover -s tests
+python3 -B scripts/check_release.py
 ```
+
+See [verification notes](verification.json) for local coverage and limitations. Fixture tests, packaging checks and live device runs cover different behavior. This repository is intended for private distribution. No open-source license has been selected.

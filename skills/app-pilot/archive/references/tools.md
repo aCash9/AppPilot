@@ -1,11 +1,11 @@
 # Local emulator tools
 
-Run `python3 <skill-dir>/scripts/app_pilot.py COMMAND`. `doctor` checks host tools without device contact; `devices` lists running local Android emulators and iOS simulators. Select a target explicitly and use its exact `android:emulator-PORT` or `ios-sim:UUID` ID.
+Run `python3 <skill-dir>/archive/scripts/app_pilot.py COMMAND`. `doctor` checks host tools without device contact; `devices` lists running local Android emulators and iOS simulators. Select a target explicitly and use its exact `android:emulator-PORT` or `ios-sim:UUID` ID.
 
 Check the developer-installed build first:
 
 ```sh
-python3 <skill-dir>/scripts/app_pilot.py check-app --device ID --app APP_ID
+python3 <skill-dir>/archive/scripts/app_pilot.py check-app --device ID --app APP_ID
 ```
 
 The command only reads app inventory. If absent, ask the developer to install the new build. The public interface does not install/reset/uninstall the app under test.
@@ -59,7 +59,7 @@ Use `ui-screen --device ID --app APP_ID --output PATH` for routine inspection an
 `ui-query`, `wait-for-element`, `wait-for-text`, `wait-for-screen`, `assert-visible` and `assert-not-visible` accept `--device`, optional `--app`, and `--text`, `--identifier` or `--ref`. Combined selectors must all match; text is a substring unless `--exact` is supplied. Example:
 
 ```sh
-python3 <skill-dir>/scripts/app_pilot.py wait-for-text --device ID --app APP_ID --text "Saved" --timeout 60 --interval 1
+python3 <skill-dir>/archive/scripts/app_pilot.py wait-for-text --device ID --app APP_ID --text "Saved" --timeout 60 --interval 1
 ```
 
 Waits have a total subprocess deadline (default30s, maximum300s). Allow time for XCTest startup; avoid repeated blind fixed sleeps. `wait-for-element` checks accessible presence in the current viewport; screen/text waits require confirmed visible semantic matches, not visual image similarity. All waits forward their identifiers/text/ref selectors to ui.screen, never ui.tree. On iOS the updated helper polls within one XCTest launch. Poll the host session through completion. A missing progress summary means the host received no completed poll marker. Unknown visibility, unavailable data and truncated inspections cannot prove absence. A zero-match query can verify nonvisibility only within the viewport accessibility scope when inspection_complete is true, inspected_count is a positive integer (the underlying hierarchy was nonempty), and truncated is false. A raw empty tree never establishes absence; this check does not prove deletion/global absence or pixel-level invisibility. Setup failures remain blockers. `ui-query` returns observations, not a feature pass. Refresh refs after any screen change.

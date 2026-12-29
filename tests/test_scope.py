@@ -3,7 +3,7 @@ import sys
 import unittest
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills/app-pilot/toolkit'))
-from app_pilot.cli import get_backend, capability_report, discover, main
+from app_pilot.archive.cli import get_backend, capability_report, discover, main
 from app_pilot.core import FIELDS, QAError
 
 
@@ -30,7 +30,7 @@ class LocalEmulatorScopeTests(unittest.TestCase):
     def test_missing_app_requests_developer_install_without_launching(self):
         from unittest.mock import Mock
         backend = Mock(); backend.execute.return_value = {'packages': ['org.other.app']}
-        with patch('app_pilot.cli.get_backend', return_value=backend), patch('app_pilot.cli.emit') as emit:
+        with patch('app_pilot.archive.cli.get_backend', return_value=backend), patch('app_pilot.archive.cli.emit') as emit:
             status = main(['check-app', '--device', 'android:emulator-5554', '--app', 'org.qa.app'])
         self.assertEqual(status, 2)
         self.assertEqual(emit.call_args.args[0]['error']['code'], 'app_not_installed')
@@ -43,7 +43,7 @@ class LocalEmulatorScopeTests(unittest.TestCase):
         for device, inventory in inventories:
             with self.subTest(device=device):
                 backend = Mock(); backend.execute.return_value = inventory
-                with patch('app_pilot.cli.get_backend', return_value=backend), patch('app_pilot.cli.emit') as emit:
+                with patch('app_pilot.archive.cli.get_backend', return_value=backend), patch('app_pilot.archive.cli.emit') as emit:
                     status = main(['check-app', '--device', device, '--app', 'org.qa.app'])
                 self.assertEqual(status, 0)
                 self.assertTrue(emit.call_args.args[0]['result']['installed'])

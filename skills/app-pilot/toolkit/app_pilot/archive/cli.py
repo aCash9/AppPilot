@@ -1,19 +1,17 @@
 """One JSON interface for the project's independent mobile tools."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import sys
 import time
-import uuid
 import subprocess
-from .core import QAError, FIELDS, validate_request, validate_batch
-from .paths import runtime_root, state_root, start_run, workspace_root
+from ..devices import build_ios_helper, discover, doctor, get_backend, sdk_path
+from ..core import QAError, FIELDS, validate_request, validate_batch
+from ..paths import runtime_root, start_run
 
-SKILL = Path(__file__).resolve().parents[2]
+SKILL = Path(__file__).resolve().parents[3]
 
 
 def emit(value):
@@ -22,7 +20,7 @@ def emit(value):
 
 def emit_result(options, value):
     if getattr(options, 'output', None):
-        from .core import write_artifact
+        from ..core import write_artifact
         write_artifact(options.output, (json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2) + '\n').encode())
     emit(value)
 
@@ -40,82 +38,8 @@ def observed_result(options, operation, args, value):
     emit_result(options, {'ok': True, 'result': value})
 
 
-def sdk_path():
-    value = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT')
-    if value:
-        return Path(value).expanduser()
-    if sys.platform == 'darwin':
-        return Path.home() / 'Library/Android/sdk'
-    if os.name == 'nt':
-        return Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'Android/Sdk'
-    return Path.home() / 'Android/Sdk'
-
-
-def doctor():
-    sdk = sdk_path()
-    adb = shutil.which('adb')
-    sdk_adb = sdk / 'platform-tools' / ('adb.exe' if os.name == 'nt' else 'adb')
-    if not adb and sdk_adb.is_file():
-        adb = str(sdk_adb)
-    return {'python': sys.version.split()[0], 'android_sdk': str(sdk),
-            'tools': {'adb': adb, 'xcrun': shutil.which('xcrun'),
-                      'java': shutil.which('java'), 'javac': shutil.which('javac')},
-            'workspace_directory': str(workspace_root()), 'runtime_directory': str(runtime_root()), 'state_directory': str(state_root()),
-            'devices': 'not contacted', 'third_party_python_packages': [],
-            'note': 'Tool presence does not verify device access or native helper readiness'}
-
-
-def get_backend(device, run_dir=None):
-    if not isinstance(device, str) or ':' not in device:
-        raise QAError('invalid_device', 'Use an explicit device ID returned by devices')
-    kind, identifier = device.split(':', 1)
-    if kind not in ('android', 'ios-sim') or (kind == 'android' and not re.fullmatch(r'emulator-[0-9]+', identifier)) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}', identifier):
-        raise QAError('invalid_device', 'Unknown platform prefix or invalid device identifier')
-    root = state_root()
-    if kind == 'ios-sim':
-        try:
-            uuid.UUID(identifier)
-        except ValueError:
-            raise QAError('invalid_device', 'Use the exact iOS simulator UUID from devices; aliases and names are refused')
-    state = root / hashlib.sha256(device.encode()).hexdigest()[:20]
-    if kind == 'android':
-        from .android import Backend
-        backend = Backend(identifier, state)
-        backend.session_dir = run_dir
-        return backend
-    from .ios import Backend
-    backend = Backend(identifier, state)
-    backend.session_dir = run_dir
-    configuration = root / 'ios-helper-simulator.json'
-    if configuration.is_file():
-        try:
-            value = json.loads(configuration.read_text())
-            backend.xctestrun = value['xctestrun']
-        except (OSError, ValueError, KeyError):
-            raise QAError('setup_required', 'Saved iOS helper build configuration is invalid; rebuild the helper')
-    return backend
-
-
-def discover(platform):
-    devices, errors = [], []
-    if platform in ('all', 'android'):
-        from .android import Backend
-        try:
-            devices.extend(Backend.discover())
-        except QAError as error:
-            errors.append({'platform': 'android', **error.as_dict()})
-    if platform in ('all', 'ios'):
-        from . import ios
-        try:
-            devices.extend(ios.discover(include_physical=False))
-        except QAError as error:
-            errors.append({'platform': 'ios', **error.as_dict()})
-    devices = [d for d in devices if (d.get('kind') == 'emulator' and d.get('state') == 'device') or (d.get('kind') == 'simulator' and d.get('state') == 'Booted')]
-    return {'devices': devices, 'errors': errors}
-
-
 def capability_report(platform):
-    from . import android, ios
+    from .. import android, ios
     mapping = {'android': android.CAPABILITIES, 'ios-sim': ios.CAPABILITIES_SIM}
     platforms = {}
     for name, declared in mapping.items():
@@ -157,7 +81,7 @@ def execute_batch(backend, steps, timings=None):
 def dispatch(backend, device, operation, args):
     validate_request(operation, args)
     if operation == 'device.info' and isinstance(device, str) and device.startswith('ios-sim:'):
-        from .core import run
+        from ..core import run
         listing = json.loads(run(['xcrun', 'simctl', 'list', 'devices', '--json']))
         matches = [item for group in listing.get('devices', {}).values() for item in group if item.get('udid') == backend.device]
         if len(matches) != 1:
@@ -176,7 +100,7 @@ def dispatch(backend, device, operation, args):
         args['filters'] = filters + ['process=' + app]
     result = backend.execute(operation, args)
     if operation in ('ui.tree', 'ui.screen'):
-        from .observation import inspection_complete
+        from ..observation import inspection_complete
         if not isinstance(result, dict) or not isinstance(result.get('elements'), list):
             raise QAError('driver_error', 'UI helper returned no elements array; this is not evidence of an empty tree')
         result.setdefault('tree_status', 'available' if result['elements'] or inspection_complete(result) else 'unavailable')
@@ -187,15 +111,15 @@ def dispatch(backend, device, operation, args):
 
 
 def read_viewport(options, backend, arguments, selector=None):
-    from .observation import observe
-    from .core import process_deadline
+    from ..observation import observe
+    from ..core import process_deadline
 
     def read():
         tree = dispatch(backend, options.device, 'ui.screen', arguments)
         return observe(tree, selector) if selector else tree
 
     if options.device.startswith('ios-sim:'):
-        from .visual_fallback import read_viewport as read_ios_viewport
+        from ..visual_fallback import read_viewport as read_ios_viewport
         return read_ios_viewport(backend, options.device, arguments, read, options.timeout,
                                  options.semantic_budget, query=selector is not None)
     if selector:
@@ -204,34 +128,6 @@ def read_viewport(options, backend, arguments, selector=None):
         with process_deadline(options.timeout):
             return read()
     return read()
-
-
-def build_ios_helper(options):
-    if sys.platform != 'darwin' or not shutil.which('xcodebuild'):
-        raise QAError('tool_missing', 'Building the original iOS helper requires full Xcode on macOS')
-    import importlib.util
-    from .core import atomic_json, run
-    root = options.output_dir.expanduser().absolute() if options.output_dir else runtime_root() / 'build/ios' / uuid.uuid4().hex
-    if root.exists() and any(root.iterdir()):
-        raise QAError('artifact_exists', 'Choose a new iOS helper output directory; existing builds are preserved')
-    generator = SKILL / 'native/ios/project.py'
-    spec = importlib.util.spec_from_file_location('qa_ios_project', generator)
-    project = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(project)
-    project.generate(root / 'project')
-    command = ['xcodebuild', 'build-for-testing', '-project', str(root / 'project/AppPilot.xcodeproj'),
-               '-scheme', 'AppPilot', '-destination', 'generic/platform=iOS Simulator',
-               '-derivedDataPath', str(root / 'products')]
-    command.append('CODE_SIGNING_ALLOWED=NO')
-    run(command, timeout=600)
-    products = root / 'products/Build/Products'
-    configurations = sorted(products.glob('*.xctestrun'))
-    if len(configurations) != 1:
-        raise QAError('build_failed', 'Build did not produce one unambiguous XCTest configuration')
-    state = state_root()
-    value = {'xctestrun': str(configurations[0]), 'target': 'simulator', 'installed': False}
-    atomic_json(state / 'ios-helper-simulator.json', value)
-    return value
 
 
 def parser():
@@ -347,7 +243,7 @@ def device_command(options, run_dir, timings):
             return get_backend(options.device, run_dir)
         return get_backend(options.device)
     if options.command in ('share-route', 'find-route', 'recall-route', 'confirm-navigation', 'save-observed-tap'):
-        from . import catalog
+        from .. import catalog
         backend = selected_backend()
         if options.command == 'share-route':
             value = catalog.share(options)
@@ -367,7 +263,7 @@ def device_command(options, run_dir, timings):
         return 0 if ok else 2
     if options.command == 'tap':
         if options.learn:
-            from .catalog import capture
+            from ..catalog import capture
             value = capture(selected_backend(), options, run_dir)
             options.navigation_metrics = {'learned_taps': int(value.get('memory_saved', False))}
             ok = value.get('verified') or bool(value.get('receipt'))
@@ -382,12 +278,12 @@ def device_command(options, run_dir, timings):
             value = selected_backend().close_session()
         else:
             value = {'closed': False}
-        from .metrics import events_for, navigation_summary
+        from ..metrics import events_for, navigation_summary
         value['navigation_memory'] = navigation_summary(events_for(run_dir))
         emit({'ok': True, 'result': value})
         return 0
     if options.command in ('learn-transition', 'recall-transition', 'list-transitions'):
-        from .transitions import list_transitions, run_transition
+        from ..transitions import list_transitions, run_transition
         if options.command == 'list-transitions':
             selected_backend()  # Validate the selected platform and device ID.
             emit({'ok': True, 'result': list_transitions(options.device, options.app)})
@@ -409,7 +305,7 @@ def device_command(options, run_dir, timings):
         emit({'ok': True, 'result': {'app': options.app, 'installed': True}})
         return 0
     if options.command == 'app-info':
-        from .metadata import app_info
+        from ..metadata import app_info
         emit({'ok': True, 'result': app_info(selected_backend(), options.device, options.app)})
         return 0
     if options.command in ('ui-screen', 'ui-tree', 'screenshot', 'tap', 'type-text'):
@@ -424,7 +320,7 @@ def device_command(options, run_dir, timings):
         observed_result(options, operation, arguments, value)
         return 0
     if options.command in ('ui-query', 'wait-for-text', 'wait-for-element', 'wait-for-screen', 'assert-visible', 'assert-not-visible'):
-        from .observation import observe, wait_for
+        from ..observation import observe, wait_for
         selector = {key: getattr(options, key) for key in ('text', 'identifier', 'ref', 'exact')}
         observe({'elements': []}, selector)  # Reject an empty selector before target access.
         backend = selected_backend()
@@ -500,7 +396,7 @@ def main(argv=None):
             spec.loader.exec_module(build)
             jdk = options.jdk or (Path(os.environ['JAVA_HOME']) if os.environ.get('JAVA_HOME') else None)
             if jdk is None and sys.platform == 'darwin':
-                from .core import run
+                from ..core import run
                 jdk = Path(run(['/usr/libexec/java_home'], timeout=10).strip())
             if jdk is None:
                 raise QAError('setup_required', 'Set JAVA_HOME or provide --jdk for the Android helper build')
@@ -511,11 +407,11 @@ def main(argv=None):
             emit({'ok': True, 'result': build_ios_helper(options)})
             return 0
         if options.command == 'developer-metrics':
-            from .metrics import render
+            from ..metrics import render
             emit({'ok': True, 'result': render(options.run_dir, options.output)})
             return 0
         if options.command == 'report':
-            from .reporting import generate_report
+            from ..reporting import generate_report
             emit({'ok': True, 'result': generate_report(options.steps, options.output, options.feature)})
             return 0
         if not options.device:
@@ -529,7 +425,7 @@ def main(argv=None):
         if options.step is not None and options.step < 1:
             raise QAError('invalid_argument', 'Use a positive observation number')
         if run_dir:
-            from .tap_journal import Journal
+            from ..tap_journal import Journal
             try:
                 options.journal = Journal(run_dir, options.device)
             except (OSError, ValueError) as error:
@@ -563,7 +459,7 @@ def main(argv=None):
                     options.journal.finish()
                 except (OSError, ValueError) as error:
                     print('Navigation capture unavailable: ' + str(error), file=sys.stderr)
-            from .metrics import record
+            from ..metrics import record
             try:
                 record(metrics_dir, options, instant, time.monotonic_ns() - started, outcome, timings)
             except OSError as error:

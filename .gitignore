@@ -17,3 +17,10 @@ skills/app-pilot/.state/
 *.xctestrun
 *.log
 .pytest_cache/
+_runtime/
+*.mobileprovision
+*.p12
+*.p8
+*.pem
+*.xcarchive/
+DerivedData/

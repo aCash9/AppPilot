@@ -1,14 +1,24 @@
 # iOS simulator helper
 
-Own source using public XCTest/UIKit APIs, with no Swift packages. Requires full Xcode on macOS and iOS Simulator 17+. Physical phones are outside this skill's supported scope.
+Own source using public XCTest/UIKit APIs, with no Swift packages. Requires full Xcode on macOS and iOS Simulator 17+. Physical phones use the separate signed path below.
 
 From the repository root:
 
 ```sh
-python3 skills/app-pilot/scripts/app_pilot.py build-ios-helper
+python3 skills/app-pilot/scripts/setup_ios.py
 ```
 
 This generates/builds a new project under `~/Documents/app-pilot/_runtime/`, saves its `.xctestrun` configuration and does not contact a simulator. First UI use installs/starts our QA host and test runner; obtain authorization for that helper setup. It never installs the app under test. `APP_PILOT_XCTESTRUN` can override the saved configuration with a build of this helper. Test products must remain writable and in place.
+
+The screenshot session binds one run directory automatically and converts PNG pixels to points. Finish the session to close XCTest. For coordinate taps the current helper returns a limited set of static navigation landmarks from before and after the tap. The host verifies screenshot regions before making a route executable. Rebuild older helpers to enable this support.
+
+## Physical iPhone
+
+After approval, build with `python3 skills/app-pilot/scripts/setup_ios.py --iphone UDID --team TEAM_ID`. Xcode can update the personal provisioning profiles. The physical selection is stored separately per device. First use installs the signed AppPilot host and test runner. If iOS denies launch, verify the profile and entitlements. Only the device owner can approve trust in Settings → General → VPN & Device Management. Rebuild expired profiles. Launch the selected app yourself before testing.
+
+The current physical runner keeps one signed XCTest alive per run, scoped to the initial foreground bundle. Xcode copies numbered requests and PNG replies through a unique directory in the test runner’s private cache. The runner waits up to 210 seconds for the host and removes the directory on normal exit. Requests expire and the host polls only for the matching response. A lost acknowledgement never triggers automatic action replay. Older helper configurations retain the one-shot XCTest attachment path until rebuilt.
+
+## Archived command interface
 
 Pass the same `--run-dir` to reuse one XCTest session across UI commands. Close it using `end-run`; idle sessions expire after five minutes. Commands without a run directory start a bounded one-shot session. Startup can take tens of seconds and may change foreground state. App-scoped commands require an explicit bundle ID and an already running app. UI operations activate that running app when necessary and disclose `activated_requested_app`. Foreground checks observe without activating. Coordinates are screen points, not screenshot pixels.
 
