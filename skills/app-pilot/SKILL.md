@@ -1,5 +1,6 @@
 ---
 name: app-pilot
+license: MIT
 description: Explore and test a developer-installed mobile app on a local iOS simulator, explicitly requested wired iPhone or Android emulator or USB-connected Android phone using screenshots, remember safe navigation and replay verified paths with evidence.
 compatibility: Python 3.9+, persistent shell stdin and local image inspection. Android platform-tools on macOS or Linux, or full Xcode and iOS 17+ simulator or paired iPhone on macOS.
 ---

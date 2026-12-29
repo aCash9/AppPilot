@@ -119,3 +119,7 @@ AppPilot stores memory, optional maps and helper builds under `~/Documents/app-p
 ## Contributing
 
 The [installable skill](skills/app-pilot/) includes the [agent instructions](skills/app-pilot/SKILL.md), Python runner and native helpers. See [contributor instructions](AGENTS.md), [tests](tests/) and the [isolated package check](scripts/check_release.py).
+
+## License
+
+AppPilot is available under the [MIT License](LICENSE).

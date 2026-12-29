@@ -14,6 +14,7 @@ SKILL = ROOT / 'skills/app-pilot'
 
 
 def check():
+    assert (SKILL / 'LICENSE').read_bytes() == (ROOT / 'LICENSE').read_bytes(), 'Skill license differs from repository license'
     text = (SKILL / 'SKILL.md').read_text(encoding='utf-8')
     header, body = text.split('---', 2)[1:]
     fields = dict(line.split(': ', 1) for line in header.strip().splitlines())
@@ -33,7 +34,7 @@ def check():
         assert not path.is_symlink(), 'Skill must not depend on symlinks: ' + str(path)
         if not path.is_file():
             continue
-        assert path.suffix in allowed, 'Unexpected distributable file: ' + str(path)
+        assert path == SKILL / 'LICENSE' or path.suffix in allowed, 'Unexpected distributable file: ' + str(path)
         assert not any(part.startswith('.') for part in path.relative_to(SKILL).parts), 'Generated/private files in skill'
         assert path.stat().st_size < 1024 * 1024, 'Unexpectedly large source file'
         content = path.read_text(encoding='utf-8')
