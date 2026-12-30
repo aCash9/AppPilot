@@ -1,21 +1,56 @@
-MIT License
+AppPilot Personal Non-Commercial License
+Version 1.0 — 30 December 2026
 
-Copyright (c) 2026 Akash Srivastava
+Copyright (c) 2026 Akash Srivastava. All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+1. Scope. This license covers the AppPilot software, its source code,
+   accompanying documentation, and assets distributed with this notice
+   (the "Software"), to the extent owned by the copyright holder.
+   Third-party materials, if any, remain subject to their respective
+   license terms.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+2. Limited permission. The copyright holder grants you a limited,
+   non-exclusive, non-transferable, royalty-free license to inspect the
+   source, download and make the copies reasonably necessary to install,
+   build and run the unmodified Software solely for your own personal,
+   non-commercial use, including private learning and hobby projects.
+   Building, signing and configuring the Software as documented, and
+   generating and retaining your own test reports, are permitted.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+3. Restrictions. Except with the copyright holder's prior written
+   permission or as required by applicable law, you may not:
+   (a) use the Software for commercial, business, professional,
+       organizational or revenue-generating purposes, including internal
+       work for an employer or client, paid services, or product integration;
+   (b) modify, adapt, translate or create derivative works of the Software
+       or its source code;
+   (c) redistribute, republish, sublicense, sell, rent, make available as
+       a service, or distribute copies or derivatives of the Software
+       to any third party; or
+   (d) remove copyright or license notices, or present another person's
+       release as an official AppPilot release.
+   The copyright holder retains all rights not expressly granted, including
+   the right to develop, publish, license and release new versions.
+
+4. Public repository. Access to source code does not grant an open-source
+   license. Nothing in this license limits rights arising independently
+   under applicable law or the GitHub Terms of Service (including any
+   applicable platform rights to view or fork a public repository).
+   Those platform rights do not grant additional permission to use, modify,
+   redistribute or commercially exploit the Software outside their scope.
+
+5. Prior versions. These terms apply to copies distributed with this
+   license. They do not revoke rights already validly granted under a
+   previous license for a particular copy or version.
+
+6. Termination. This license terminates if you violate its terms.
+   Upon termination, you must stop using the Software and delete copies
+   in your possession or control, except where applicable law or an
+   independently valid license permits continued retention or use.
+
+7. Disclaimer. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+   ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES
+   OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   NON-INFRINGEMENT. TO THE MAXIMUM EXTENT PERMITTED BY LAW, THE COPYRIGHT
+   HOLDER IS NOT LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING
+   FROM OR RELATING TO THE SOFTWARE OR ITS USE.

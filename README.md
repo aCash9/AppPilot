@@ -116,10 +116,10 @@ Each run lives under `~/Documents/app-pilot/<app-id>/runs/<run-id>/`.
 
 AppPilot stores memory, optional maps and helper builds under `~/Documents/app-pilot/_runtime/`. Screenshots and reports may contain personal data. Review them before sharing and check your coding agent's data settings before using sensitive accounts.
 
-## Contributing
+## Development and feedback
 
-The [installable skill](skills/app-pilot/) includes the [agent instructions](skills/app-pilot/SKILL.md), Python runner and native helpers. See [contributor instructions](AGENTS.md), [tests](tests/) and the [isolated package check](scripts/check_release.py).
+AppPilot is developed and maintained by Akash Srivastava. Feedback and bug reports are welcome, but external code contributions, modified distributions and unofficial releases are not authorized. The official releases are maintained by the author.
 
 ## License
 
-AppPilot is available under the [MIT License](LICENSE).
+AppPilot is **source-available, not open source**. It is free to install and use unmodified for personal, non-commercial purposes under the [AppPilot Personal Non-Commercial License](LICENSE). Commercial use (including employer or client work), modifications, and redistribution are prohibited without the author's prior written permission. These terms do not revoke permissions validly granted under an earlier license.
